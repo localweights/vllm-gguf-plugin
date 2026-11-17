@@ -19,10 +19,12 @@ the mmaps); it is called once at the end of the process's last GGUF load.
 
 from __future__ import annotations
 
+import copy
 import gc
 import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
 from typing import Any
 
 import gguf
@@ -53,42 +55,59 @@ def _key_for(path: Any) -> _Key | None:
     return (real, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
+def _evict_stale_locked(key: _Key) -> None:
+    """Drop readers/memos for the same realpath under an older key (lock held)."""
+    for old in [k for k in _readers if k[0] == key[0] and k != key]:
+        del _readers[old]
+    for old in [k for k in _memo if k[0] == key[0] and k != key]:
+        del _memo[old]
+
+
+def _reader_for_key(key: _Key, path: Any) -> "gguf.GGUFReader":
+    """Shared reader for an already-computed *key* (lock must be held)."""
+    global _parses, _hits
+    reader = _readers.get(key)
+    if reader is not None:
+        _hits += 1
+        return reader
+    _evict_stale_locked(key)
+    reader = gguf.GGUFReader(path)
+    _readers[key] = reader
+    _parses += 1
+    return reader
+
+
 def get_reader(path: Any) -> "gguf.GGUFReader":
     """Return the shared ``GGUFReader`` for *path*, parsing it at most once.
 
     A path that cannot be stat'ed is passed straight to ``gguf.GGUFReader`` so
     the caller sees exactly the error it saw before the cache existed.
     """
-    global _parses, _hits
     key = _key_for(path)
     if key is None:
         return gguf.GGUFReader(path)
     with _lock:
-        reader = _readers.get(key)
-        if reader is not None:
-            _hits += 1
-            return reader
-        reader = gguf.GGUFReader(path)
-        _readers[key] = reader
-        _parses += 1
-        return reader
+        return _reader_for_key(key, path)
 
 
 def memoize(path: Any, name: str, fn: Callable[["gguf.GGUFReader"], Any]) -> Any:
     """Compute ``fn(reader)`` once per cached reader and remember the result.
 
-    Uncacheable paths (stat fails) are computed every time and never stored.
-    The returned object is shared: callers must treat it as read-only.
+    The path is stat'ed exactly once; the same key selects both the reader and
+    the memo slot, so a file replaced mid-call can never store a new reader's
+    value under the old key.  Uncacheable paths (stat fails) are computed every
+    time and never stored.  The returned object is shared: callers must treat
+    it as read-only.
     """
     key = _key_for(path)
     if key is None:
-        return fn(get_reader(path))
+        return fn(gguf.GGUFReader(path))
     with _lock:
-        slot = _memo.setdefault(key, {})
-        if name in slot:
+        slot = _memo.get(key)
+        if slot is not None and name in slot:
             return slot[name]
-        value = fn(get_reader(path))
-        slot[name] = value
+        value = fn(_reader_for_key(key, path))
+        _memo.setdefault(key, {})[name] = value
         return value
 
 
@@ -138,12 +157,12 @@ def tensor_names(path: Any) -> frozenset[str]:
     )
 
 
-def tensor_type_names(path: Any) -> dict[str, str]:
-    """``{tensor name: quant type name}`` for every tensor (do not mutate)."""
+def tensor_type_names(path: Any) -> Mapping[str, str]:
+    """``{tensor name: quant type name}`` for every tensor (read-only view)."""
     return memoize(
         path,
         "tensor_type_names",
-        lambda r: {t.name: t.tensor_type.name for t in r.tensors},
+        lambda r: MappingProxyType({t.name: t.tensor_type.name for t in r.tensors}),
     )
 
 
@@ -169,5 +188,13 @@ def has_output_weight(path: Any) -> bool:
 
 
 def metadata(path: Any, compute: Callable[["gguf.GGUFReader"], dict]) -> dict:
-    """Full KV metadata dict built by *compute*; returns a shallow copy."""
-    return dict(memoize(path, "metadata", compute))
+    """Full KV metadata dict built by *compute*.
+
+    Returns a private copy: the dict and one level of container values
+    (lists / arrays) are copied so callers cannot corrupt the memo.
+    """
+    shared = memoize(path, "metadata", compute)
+    return {
+        k: copy.copy(v) if isinstance(v, (list, dict, set)) or hasattr(v, "copy") else v
+        for k, v in shared.items()
+    }

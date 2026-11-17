@@ -150,6 +150,18 @@ class GGUFModelLoader(BaseModelLoader):
     def load_model(
         self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
     ) -> nn.Module:
+        # Decided up front; the cache is released even if the last load raises,
+        # but never after a non-last load (the draft still needs the readers).
+        last = _is_last_load_in_process(vllm_config, model_config)
+        try:
+            return self._load_model_impl(vllm_config, model_config, prefix)
+        finally:
+            if last:
+                gguf_reader_cache.clear()
+
+    def _load_model_impl(
+        self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
+    ) -> nn.Module:
         device_config = vllm_config.device_config
         adapter = self._prepare_adapter(model_config)
         vllm_config.model_config.hf_config = model_config.hf_config
@@ -181,6 +193,4 @@ class GGUFModelLoader(BaseModelLoader):
                     "MEM-DEBUG post-process_weights allocated=%.2f GiB",
                     torch.cuda.memory_allocated() / 2**30,
                 )
-        if _is_last_load_in_process(vllm_config, model_config):
-            gguf_reader_cache.clear()
         return model

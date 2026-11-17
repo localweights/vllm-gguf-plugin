@@ -19,6 +19,8 @@ N_TOKENS = 4321
 
 
 def test_imports_worktree_plugin():
+    # Guard: only passes when pytest runs from this worktree (PYTHONPATH=<worktree>),
+    # so the tests exercise this checkout and not an installed older plugin.
     root = Path(__file__).resolve().parents[1]
     assert Path(vllm_gguf_plugin.__file__).resolve().is_relative_to(root)
 
@@ -182,7 +184,13 @@ def test_converted_functions_match_original(gguf_file):
     got_meta = qwen35_config._read_gguf_metadata(gguf_file)
     assert got_meta.keys() == orig_meta.keys()
     for k in orig_meta:
-        assert np.array_equal(np.asarray(got_meta[k], dtype=object), np.asarray(orig_meta[k], dtype=object)) or got_meta[k] == orig_meta[k]
+        g, o = got_meta[k], orig_meta[k]
+        if isinstance(o, np.ndarray) or isinstance(g, np.ndarray):
+            assert np.array_equal(np.asarray(g), np.asarray(o)), k
+        elif isinstance(o, list):
+            assert isinstance(g, list) and list(g) == list(o), k
+        else:
+            assert g == o, k
     # returned dict is a private copy
     got_meta["general.architecture"] = "mutated"
     assert qwen35_config._read_gguf_metadata(gguf_file)["general.architecture"] == "qwen35"
@@ -243,3 +251,169 @@ def test_all_plugin_py_files_end_with_newline():
         if p.stat().st_size and not p.read_bytes().endswith(b"\n")
     ]
     assert not bad, bad
+
+
+# ------------------------------------------------ review fixes: stat/evict/copies
+
+
+def test_memoize_stats_once(gguf_file, monkeypatch):
+    calls = {"n": 0}
+    real = grc._key_for
+
+    def counting(path):
+        calls["n"] += 1
+        return real(path)
+
+    monkeypatch.setattr(grc, "_key_for", counting)
+    assert grc.vocab_size(gguf_file) == N_TOKENS
+    assert calls["n"] == 1
+
+
+def test_stale_entries_evicted_on_key_change(gguf_file):
+    grc.vocab_size(gguf_file)
+    assert grc.stats()["entries"] == 1
+    st = os.stat(gguf_file)
+    os.utime(gguf_file, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    grc.vocab_size(gguf_file)
+    assert grc.stats()["entries"] == 1
+    assert len(grc._memo) == 1
+    assert len(grc._readers) == 1
+
+
+def test_tensor_type_names_read_only(gguf_file):
+    m = grc.tensor_type_names(gguf_file)
+    with pytest.raises(TypeError):
+        m["x"] = "F32"  # type: ignore[index]
+    assert m["output.weight"] == "F16"
+
+
+def test_metadata_container_values_are_private_copies(gguf_file):
+    def compute(r):
+        return {"toks": list(r.get_field(gguf.Keys.Tokenizer.LIST).contents()),
+                "arr": np.arange(3)}
+
+    a = grc.metadata(gguf_file, compute)
+    a["toks"].append("x")
+    a["arr"][0] = 99
+    b = grc.metadata(gguf_file, compute)
+    assert len(b["toks"]) == N_TOKENS
+    assert b["arr"][0] == 0
+
+
+# ------------------------------------------------ release hooks
+
+
+class _Obj:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def _cfg(spec):
+    return _Obj(speculative_config=spec)
+
+
+def test_is_last_load_no_spec():
+    from vllm_gguf_plugin.loader import _is_last_load_in_process as last
+
+    target = _Obj()
+    assert last(_cfg(None), target) is True
+    assert last(_Obj(), target) is True  # attribute missing entirely
+
+
+def test_is_last_load_mtp_target_then_draft():
+    from vllm_gguf_plugin.loader import _is_last_load_in_process as last
+
+    target, draft = _Obj(), _Obj()
+    cfg = _cfg(_Obj(draft_model_config=draft))
+    assert last(cfg, target) is False  # draft still pending: keep cache
+    assert last(cfg, draft) is True
+    # a copied/rewrapped draft config is NOT recognised (documented fragility)
+    assert last(cfg, _Obj()) is False
+
+
+def test_is_last_load_ngram_and_custom_share_target_config():
+    from vllm_gguf_plugin.loader import _is_last_load_in_process as last
+
+    target = _Obj()
+    # ngram / custom class set draft_model_config = target_model_config
+    assert last(_cfg(_Obj(draft_model_config=target)), target) is True
+    # spec config present but no draft model config
+    assert last(_cfg(_Obj(draft_model_config=None)), target) is True
+
+
+def _loader(monkeypatch, impl):
+    from vllm_gguf_plugin.loader import GGUFModelLoader
+
+    ldr = object.__new__(GGUFModelLoader)
+    monkeypatch.setattr(GGUFModelLoader, "_load_model_impl", impl)
+    cleared = []
+    monkeypatch.setattr(grc, "clear", lambda: cleared.append(1))
+    return ldr, cleared
+
+
+def test_load_model_clears_after_last_load(monkeypatch):
+    ldr, cleared = _loader(monkeypatch, lambda self, v, m, p="": "model")
+    target = _Obj()
+    assert ldr.load_model(_cfg(None), target) == "model"
+    assert cleared == [1]
+
+
+def test_load_model_keeps_cache_for_non_last_load(monkeypatch):
+    ldr, cleared = _loader(monkeypatch, lambda self, v, m, p="": "model")
+    target, draft = _Obj(), _Obj()
+    cfg = _cfg(_Obj(draft_model_config=draft))
+    ldr.load_model(cfg, target)
+    assert cleared == []
+    ldr.load_model(cfg, draft)
+    assert cleared == [1]
+
+
+def test_load_model_clears_even_if_last_load_raises(monkeypatch):
+    def boom(self, v, m, p=""):
+        raise RuntimeError("load failed")
+
+    ldr, cleared = _loader(monkeypatch, boom)
+    with pytest.raises(RuntimeError):
+        ldr.load_model(_cfg(None), _Obj())
+    assert cleared == [1]
+
+
+def test_load_model_non_last_raise_does_not_clear(monkeypatch):
+    def boom(self, v, m, p=""):
+        raise RuntimeError("target failed")
+
+    ldr, cleared = _loader(monkeypatch, boom)
+    target, draft = _Obj(), _Obj()
+    with pytest.raises(RuntimeError):
+        ldr.load_model(_cfg(_Obj(draft_model_config=draft)), target)
+    assert cleared == []
+
+
+def test_create_engine_config_patch_clears(monkeypatch):
+    from vllm.engine.arg_utils import EngineArgs
+
+    from vllm_gguf_plugin import plugin
+
+    calls = []
+
+    def fake_create(self, *a, **kw):
+        calls.append((a, kw))
+        if kw.get("raise_"):
+            raise ValueError("bad config")
+        return "cfg"
+
+    monkeypatch.setattr(EngineArgs, "create_engine_config", fake_create)
+    monkeypatch.delattr(EngineArgs, "_gguf_create_engine_config_patched", raising=False)
+    cleared = []
+    monkeypatch.setattr(grc, "clear", lambda: cleared.append(1))
+
+    plugin._patch_engine_config_cache_release()
+    assert EngineArgs.create_engine_config(object(), 1, k=2) == "cfg"
+    assert calls == [((1,), {"k": 2})] and cleared == [1]
+    with pytest.raises(ValueError):
+        EngineArgs.create_engine_config(object(), raise_=True)
+    assert cleared == [1, 1]  # cleared even when config creation raises
+    # idempotent: a second patch call does not double-wrap
+    plugin._patch_engine_config_cache_release()
+    EngineArgs.create_engine_config(object())
+    assert cleared == [1, 1, 1]
