@@ -28,7 +28,8 @@ from typing import Any
 import gguf
 from vllm.logger import init_logger
 
-logger = init_logger(__name__)
+# vLLM attaches its handler to the "vllm" logger tree only; a bare plugin module name is swallowed.
+logger = init_logger("vllm.gguf_plugin." + __name__.rsplit(".", 1)[-1])
 
 _Key = tuple[str, int, int, int]
 
