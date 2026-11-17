@@ -16,6 +16,7 @@ from vllm.model_executor.model_loader.utils import (
 )
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from . import gguf_reader_cache
 from .quantization import GGUFConfig
 from .weight_utils import download_gguf, resolve_local_gguf
 from .weights_adapter import get_weights_adapter
@@ -62,6 +63,23 @@ def _mem_debug_iterator(weights):
             )
             last = alloc
         yield name, tensor
+
+
+def _is_last_load_in_process(vllm_config: VllmConfig, model_config: ModelConfig) -> bool:
+    """True when no further GGUF load follows this ``load_model`` call.
+
+    ``load_model`` runs for the target and, when speculative decoding uses a
+    draft model (MTP head), again for the draft *after* the target.  The parsed
+    GGUF readers are shared by both, so they may only be released after the
+    last of them.  The draft is recognised by identity with
+    ``speculative_config.draft_model_config``; a target load with a draft
+    pending keeps the cache.
+    """
+    spec = getattr(vllm_config, "speculative_config", None)
+    draft_cfg = getattr(spec, "draft_model_config", None) if spec else None
+    if draft_cfg is None:
+        return True  # no draft model configured: the target is the last load
+    return model_config is draft_cfg
 
 
 class GGUFModelLoader(BaseModelLoader):
@@ -163,4 +181,6 @@ class GGUFModelLoader(BaseModelLoader):
                     "MEM-DEBUG post-process_weights allocated=%.2f GiB",
                     torch.cuda.memory_allocated() / 2**30,
                 )
+        if _is_last_load_in_process(vllm_config, model_config):
+            gguf_reader_cache.clear()
         return model
