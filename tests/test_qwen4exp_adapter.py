@@ -427,3 +427,61 @@ def test_qwen4exp_mtp_placeholder_sharing(monkeypatch):
     target_inner.embed_tokens = nn.Embedding(64, 16)
     eu.maybe_share_target_embed(draft, draft.model, target_inner)
     assert draft.model.embed_tokens is target_inner.embed_tokens
+
+
+def test_qwen4exp_mtp_signature_and_draft_unquantized(monkeypatch):
+    import inspect
+    from vllm.config import speculative as spec
+    from vllm.models.qwen4_exp.nvidia import mtp as q4
+    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eu
+    import vllm_gguf_plugin.mtp_enable as mtp_enable
+    from vllm_gguf_plugin.weights_adapter import default as wa
+
+    class FakePred:
+        def __init__(self, *, vllm_config, prefix=""):
+            self.vllm_config = vllm_config
+
+    class FakeQ4MTP:
+        def __init__(self, *, vllm_config, prefix=""):
+            self.vllm_config = vllm_config
+
+    def fake_make_draft(vllm_config, mtp_start_layer_idx, num_mtp_layers):
+        return SimpleNamespace(
+            quant_config=SimpleNamespace(get_name=lambda: "gguf", unquantized_modules=[]),
+            load_config=None,
+        )
+
+    monkeypatch.setattr(q4, "Qwen4ExpMultiTokenPredictor", FakePred)
+    monkeypatch.setattr(q4, "Qwen4ExpMTP", FakeQ4MTP)
+    monkeypatch.setattr(q4, "_make_draft_vllm_config", fake_make_draft)
+    monkeypatch.setattr(q4, "_gguf_mtp_placeholder_patched", False, raising=False)
+    monkeypatch.setattr(eu, "_gguf_mtp_log_patched", False, raising=False)
+    monkeypatch.setattr(eu, "maybe_share_target_embed", eu.maybe_share_target_embed)
+    monkeypatch.setattr(spec.SpeculativeConfig, "_gguf_mtp_patched", False, raising=False)
+    monkeypatch.setattr(spec.SpeculativeConfig, "hf_config_override", spec.SpeculativeConfig.hf_config_override)
+    monkeypatch.setattr(spec.SpeculativeConfig, "__post_init__", spec.SpeculativeConfig.__post_init__)
+    monkeypatch.setattr(wa.GGUFWeightsAdapter, "_gguf_mtp_namemap_patched", False, raising=False)
+    monkeypatch.setattr(wa.GGUFWeightsAdapter, "build_name_map", wa.GGUFWeightsAdapter.build_name_map)
+    mtp_enable.install()
+
+    sig = inspect.signature(q4.Qwen4ExpMTP.__init__)
+    assert "vllm_config" in sig.parameters
+    assert "prefix" in sig.parameters
+
+    src_vc = SimpleNamespace(
+        quant_config=SimpleNamespace(
+            get_name=lambda: "gguf",
+            unquantized_modules=[
+                "mtp.layers.40.mlp.gate",
+                "mtp.layers.40.mlp.shared_expert_gate",
+                "mtp.layers.40.self_attn.indexer.index_qk_proj",
+            ],
+        ),
+        load_config=None,
+    )
+    draft_vc = q4._make_draft_vllm_config(src_vc, 40, 1)
+    assert draft_vc.quant_config.unquantized_modules == [
+        "mtp.layers.40.mlp.gate",
+        "mtp.layers.40.mlp.shared_expert_gate",
+        "mtp.layers.40.self_attn.indexer.index_qk_proj",
+    ]

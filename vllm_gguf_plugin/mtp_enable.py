@@ -26,6 +26,7 @@ calling the original, so the draft ``ModelConfig`` is built from a valid
 config source and gets the ``.gguf`` via ``model_weights``.
 """
 
+import functools
 import inspect
 
 
@@ -232,6 +233,7 @@ def install() -> None:
     def _wrap_init(mod, cls):
         _orig_init = cls.__init__
 
+        @functools.wraps(_orig_init)
         def __init__(self, *args, **kwargs):
             vc = kwargs.get("vllm_config")
             if vc is None and args:
@@ -266,6 +268,27 @@ def install() -> None:
     if _q4 is not None and not getattr(_q4, "_gguf_mtp_placeholder_patched", False):
         _wrap_init(_q4, _q4.Qwen4ExpMultiTokenPredictor)
         _wrap_init(_q4, _q4.Qwen4ExpMTP)
+        _orig_make_draft = getattr(_q4, "_make_draft_vllm_config", None)
+        if _orig_make_draft is not None:
+
+            @functools.wraps(_orig_make_draft)
+            def _make_draft_vllm_config_gguf(vllm_config, *args, **kwargs):
+                draft_vc = _orig_make_draft(vllm_config, *args, **kwargs)
+                src_qc = getattr(vllm_config, "quant_config", None)
+                dst_qc = getattr(draft_vc, "quant_config", None)
+                if (
+                    _is_gguf_cfg(vllm_config)
+                    and src_qc is not None
+                    and dst_qc is not None
+                    and hasattr(src_qc, "unquantized_modules")
+                    and hasattr(dst_qc, "unquantized_modules")
+                ):
+                    for mod_name in src_qc.unquantized_modules:
+                        if mod_name not in dst_qc.unquantized_modules:
+                            dst_qc.unquantized_modules.append(mod_name)
+                return draft_vc
+
+            _q4._make_draft_vllm_config = _make_draft_vllm_config_gguf
         _q4._gguf_mtp_placeholder_patched = True
 
     def _is_placeholder_draft(draft) -> bool:
