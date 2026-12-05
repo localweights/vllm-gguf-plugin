@@ -37,8 +37,12 @@ def installed(monkeypatch):
     """Install plugin wrappers over fakes of the Qwen3_5 MTP classes."""
     from vllm.config import speculative as spec
     from vllm.model_executor.models import qwen3_5_mtp as q
-    from vllm.v1.spec_decode import llm_base_proposer as prop
     from vllm.v1.worker.gpu.spec_decode.eagle import utils as eu
+
+    try:
+        from vllm.v1.spec_decode import llm_base_proposer as prop
+    except ImportError:
+        prop = None
 
     allocs = []
 
@@ -69,9 +73,20 @@ def installed(monkeypatch):
     monkeypatch.setattr(q, "Qwen3_5MultiTokenPredictor", FakePredictor)
     monkeypatch.setattr(q, "Qwen3_5MTP", FakeMTP)
     monkeypatch.setattr(q, "_gguf_mtp_placeholder_patched", False, raising=False)
-    monkeypatch.setattr(prop.SpecDecodeBaseProposer, "_gguf_mtp_share_patched", False, raising=False)
-    monkeypatch.setattr(prop.SpecDecodeBaseProposer, "_maybe_share_embeddings", prop.SpecDecodeBaseProposer._maybe_share_embeddings)
-    monkeypatch.setattr(prop.SpecDecodeBaseProposer, "_maybe_share_lm_head", prop.SpecDecodeBaseProposer._maybe_share_lm_head)
+    if prop is not None:
+        monkeypatch.setattr(
+            prop.SpecDecodeBaseProposer, "_gguf_mtp_share_patched", False, raising=False
+        )
+        monkeypatch.setattr(
+            prop.SpecDecodeBaseProposer,
+            "_maybe_share_embeddings",
+            prop.SpecDecodeBaseProposer._maybe_share_embeddings,
+        )
+        monkeypatch.setattr(
+            prop.SpecDecodeBaseProposer,
+            "_maybe_share_lm_head",
+            prop.SpecDecodeBaseProposer._maybe_share_lm_head,
+        )
     monkeypatch.setattr(eu, "_gguf_mtp_log_patched", False, raising=False)
     monkeypatch.setattr(eu, "maybe_share_target_embed", eu.maybe_share_target_embed)
     monkeypatch.setattr(spec.SpeculativeConfig, "_gguf_mtp_patched", False, raising=False)
@@ -121,9 +136,11 @@ def test_mrv2_share_path_with_quantized_target(installed, monkeypatch):
     )
     vc = types.SimpleNamespace(speculative_config=spec_cfg, load_config=object())
     monkeypatch.setattr(eu, "get_model", lambda **k: draft)
-    monkeypatch.setattr(eu, "get_pp_safe_draft_load_config", lambda c: c)
+    if hasattr(eu, "get_pp_safe_draft_load_config"):
+        monkeypatch.setattr(eu, "get_pp_safe_draft_load_config", lambda c: c)
     monkeypatch.setattr(eu, "get_draft_load_config", lambda c: vc.load_config)
-    monkeypatch.setattr(eu, "get_pp_group", lambda: types.SimpleNamespace(world_size=1))
+    if hasattr(eu, "get_pp_group"):
+        monkeypatch.setattr(eu, "get_pp_group", lambda: types.SimpleNamespace(world_size=1))
     monkeypatch.setattr(eu, "replace", lambda c, **k: c)
 
     out = eu.load_eagle_model(target, vc)
@@ -136,6 +153,8 @@ def test_mrv2_share_path_with_quantized_target(installed, monkeypatch):
 
 
 def test_mrv1_wrapper_shares_modules(installed):
+    if installed.prop is None:
+        pytest.skip("MRV1 SpecDecodeBaseProposer removed in this vLLM")
     P = installed.prop.SpecDecodeBaseProposer
     draft = installed.q.Qwen3_5MTP(vllm_config=_gguf_cfg())
     target = _target()
@@ -148,6 +167,8 @@ def test_mrv1_wrapper_shares_modules(installed):
 
 
 def test_mrv1_wrapper_defers_to_upstream_for_other_drafts(installed):
+    if installed.prop is None:
+        pytest.skip("MRV1 SpecDecodeBaseProposer removed in this vLLM")
     P = installed.prop.SpecDecodeBaseProposer
     other = types.SimpleNamespace(model=nn.Module())
     # a non-placeholder draft must hit the ORIGINAL (needs a pp group -> fails

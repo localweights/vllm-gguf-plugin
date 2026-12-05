@@ -35,7 +35,11 @@ from typing import Any
 
 import torch
 from vllm.model_executor.layers.attention import Attention, MLAAttention
-from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+
+try:  # vLLM >= 0.34 deleted MRV1 gpu_model_runner
+    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+except ImportError:
+    GPUModelRunner = None  # type: ignore[assignment,misc]
 
 try:  # vLLM >= 0.33: moved out of vllm.utils.torch_utils
     from vllm.v1.kv_cache_interface import is_quantized_kv_cache
@@ -74,9 +78,17 @@ def _patch_init_fp8_kv_scales() -> None:
     _zero_kv_entry for the kv_caches loop so list entries from mamba/GDN
     groups are handled instead of crashing.
 
-    On vLLM >= 0.33 the patched method no longer exists; the hook is then a
-    no-op (the upstream bug it guarded is gone — see the module docstring).
+    On vLLM >= 0.33 the patched method no longer exists; on >= 0.34 MRV1
+    GPUModelRunner itself was deleted. The hook is then a no-op (the upstream
+    bug it guarded is gone — see the module docstring).
     """
+    if GPUModelRunner is None:
+        logger.info(
+            "MRV1 GPUModelRunner is absent in this vLLM (>= 0.34); "
+            "the hybrid sleep/wake fix is inert-but-harmless here."
+        )
+        return
+
     if getattr(GPUModelRunner, "_gguf_sleep_wake_patched", False):
         return
 

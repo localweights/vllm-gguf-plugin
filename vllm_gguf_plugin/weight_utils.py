@@ -186,12 +186,14 @@ def partition_unmapped_gguf_tensors(
     if not unmapped:
         return 0
 
-    if arch not in ("qwen35", "qwen35moe"):
+    if arch not in ("qwen35", "qwen35moe", "qwen4exp"):
         raise GGUFUnmappedTensorError(unmapped)
 
     mtp_tensors: list[str] = []
     error_tensors: list[str] = []
     for name in unmapped:
+        if arch == "qwen4exp" and name == "per_layer_token_embd.weight":
+            continue
         m = _BLK_IDX_RE.match(name)
         if m:
             idx = int(m.group(1))

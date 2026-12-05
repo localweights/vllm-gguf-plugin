@@ -60,7 +60,10 @@ import torch
 
 
 def _install_mrv1() -> None:
-    from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
+    try:  # vLLM >= 0.34 deleted MRV1 llm_base_proposer
+        from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
+    except ImportError:
+        return
 
     if getattr(SpecDecodeBaseProposer, "_gguf_dynamic_k0_skip_patched", False):
         return

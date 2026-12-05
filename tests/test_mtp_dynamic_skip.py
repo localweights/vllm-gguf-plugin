@@ -10,11 +10,23 @@ so we can assert exactly when the draft forward would have run.
 import importlib.util
 from types import SimpleNamespace
 
+import importlib.util
+from types import SimpleNamespace
+
 import pytest
 import torch
-from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
+
+try:
+    from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
+except ImportError:
+    SpecDecodeBaseProposer = None
 
 import vllm_gguf_plugin.mtp_dynamic_skip as mds
+
+needs_mrv1 = pytest.mark.skipif(
+    SpecDecodeBaseProposer is None,
+    reason="this vLLM has no Model Runner V1 proposer",
+)
 
 # Model Runner V2 speculators only exist on vLLM >= 0.29.
 _MRV2_AVAILABLE = (
@@ -82,6 +94,7 @@ def _step_kwargs(batch_size: int, seed: int) -> dict:
     )
 
 
+@needs_mrv1
 def test_k0_dynamic_skips_draft_forward(patched):
     p = _make_proposer(dynamic=True)
     kwargs = _step_kwargs(batch_size=3, seed=0)
@@ -96,6 +109,7 @@ def test_k0_dynamic_skips_draft_forward(patched):
     assert p._last_draft_probs is None
 
 
+@needs_mrv1
 def test_k_positive_unchanged(patched):
     p = _make_proposer(dynamic=True)
     kwargs = _step_kwargs(batch_size=2, seed=1)
@@ -110,6 +124,7 @@ def test_k_positive_unchanged(patched):
     assert out.shape == (2, 1)
 
 
+@needs_mrv1
 def test_k0_static_config_falls_through(patched):
     """Without a dynamic schedule the wrapper must not intervene."""
     p = _make_proposer(dynamic=False)
@@ -118,6 +133,7 @@ def test_k0_static_config_falls_through(patched):
     assert len(patched.calls) == 1, "static config: upstream handles k=0 itself"
 
 
+@needs_mrv1
 def test_transition_0_to_1_matches_always_on(patched):
     """A k=1 step after a k=0 skip must present the draft forward with
     exactly the inputs an always-on run would have produced."""
@@ -144,12 +160,14 @@ def test_transition_0_to_1_matches_always_on(patched):
     )
 
 
+@needs_mrv1
 def test_install_idempotent(patched):
     before = SpecDecodeBaseProposer.propose
     mds.install()
     assert SpecDecodeBaseProposer.propose is before
 
 
+@needs_mrv1
 def test_positional_args_supported(patched):
     """The only in-tree call site uses keywords, but positional calls must
     still resolve batch size / device correctly."""
@@ -292,6 +310,7 @@ def test_mrv2_install_idempotent(mrv2_patched):
     assert TargetDependentARSpeculator.propose is before
 
 
+@needs_mrv1
 def test_install_wires_mrv1():
     """Wiring proof: install() patches the MRV1 proposer."""
     SpecDecodeBaseProposer._gguf_dynamic_k0_skip_patched = False

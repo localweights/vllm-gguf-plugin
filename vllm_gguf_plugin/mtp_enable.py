@@ -268,10 +268,13 @@ def install() -> None:
 
     # MRV1 (vLLM 0.25 and 0.33's SpecDecodeBaseProposer): share at MODULE
     # level -- no `.weight` access, so quantized target params are fine.
-    from vllm.v1.spec_decode import llm_base_proposer as _prop
+    try:  # vLLM >= 0.34 deleted MRV1 llm_base_proposer
+        from vllm.v1.spec_decode import llm_base_proposer as _prop
+    except ImportError:
+        _prop = None
 
-    P = _prop.SpecDecodeBaseProposer
-    if not getattr(P, "_gguf_mtp_share_patched", False):
+    P = getattr(_prop, "SpecDecodeBaseProposer", None) if _prop is not None else None
+    if P is not None and not getattr(P, "_gguf_mtp_share_patched", False):
 
         def _share_embeddings(self, target_language_model):
             inner = getattr(target_language_model, "model", None)

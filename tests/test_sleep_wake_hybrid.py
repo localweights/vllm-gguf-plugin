@@ -11,7 +11,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import CacheConfig, CompilationConfig
-from vllm.v1.worker.gpu_model_runner import GPUModelRunner as _GPUModelRunner
+try:
+    from vllm.v1.worker.gpu_model_runner import GPUModelRunner as _GPUModelRunner
+except ImportError:
+    _GPUModelRunner = None
 
 from vllm_gguf_plugin.sleep_wake_hybrid import (
     _patch_init_fp8_kv_scales,
@@ -189,8 +192,8 @@ def test_patched_idempotent():
 
 
 @pytest.mark.skipif(
-    HAS_FP8_SCALE_HOOK,
-    reason="this vLLM still has GPUModelRunner.init_fp8_kv_scales",
+    _GPUModelRunner is None or HAS_FP8_SCALE_HOOK,
+    reason="MRV1 GPUModelRunner removed or still has init_fp8_kv_scales",
 )
 def test_install_is_inert_without_upstream_hook():
     """vLLM >= 0.33 deleted init_fp8_kv_scales; installing must not raise and
