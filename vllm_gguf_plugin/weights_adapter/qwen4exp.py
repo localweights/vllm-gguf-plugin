@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _QWEN4_MODEL_TYPES = frozenset(
-    {"qwen4_exp_text", "qwen4_exp", "qwen4_moe", "qwen4_moe_text"}
+    {"qwen4_exp_text", "qwen4_exp", "qwen4_moe", "qwen4_moe_text", "qwen4_exp_mtp"}
 )
 _UNQUANTIZED_NAMES = frozenset({"F32", "BF16", "F16"})
 
@@ -49,6 +49,7 @@ _P_HC_DOWN_INJ = "__qwen4_hc_down_inject__."
 _P_HC_PLAIN = "__qwen4_hc_plain__."
 _P_IDX_Q = "__qwen4_idx_q__."
 _P_IDX_K = "__qwen4_idx_k__."
+_P_MTP_EH = "__qwen4_mtp_eh__."
 
 
 def _dequantize_to_bf16(tensor: torch.Tensor, qtype: int | None) -> torch.Tensor:
@@ -83,6 +84,8 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
         self._gdn_layer_indices: set[int] = set()
         self._virtual_targets: dict[str, list[str]] = {}
         self._indexer_pairs_by_layer: dict[int, tuple[str, str]] = {}
+        self._is_mtp: bool = False
+        self._mtp_layer_idx: int = 0
 
     @classmethod
     def matches(cls, config) -> bool:
@@ -120,6 +123,9 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
         """Build deterministic GGUF->HF tensor map covering merged & unmerged layouts."""
         self._init_dims(model_config)
         text_cfg = model_config.hf_config.get_text_config()
+        if getattr(model_config.hf_config, "model_type", None) == "qwen4_exp_mtp":
+            return self._build_mtp_name_map(text_cfg)
+        self._is_mtp = False
         num_layers = int(text_cfg.num_hidden_layers)
         layer_types = list(text_cfg.layer_types)
 
@@ -298,6 +304,63 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
 
         return gguf_to_hf
 
+    def _build_mtp_name_map(self, text_cfg) -> dict[str, str]:
+        """Build deterministic GGUF->HF tensor map for Qwen4ExpMTP (blk.<L>.*)."""
+        self._is_mtp = True
+        self._ple_layer_indices = []
+        layer_idx = int(text_cfg.num_hidden_layers)
+        self._mtp_layer_idx = layer_idx
+        self._gdn_layer_indices = set()
+        self._qsa_layer_indices = {layer_idx}
+
+        b = f"blk.{layer_idx}"
+        m = "mtp.layers.0"
+        gguf_to_hf: dict[str, str] = {
+            f"{b}.nextn.eh_proj.weight": f"{_P_MTP_EH}weight",
+            f"{b}.nextn.enorm.weight": "mtp.pre_fc_norm_embedding.weight",
+            f"{b}.nextn.hnorm.weight": "mtp.pre_fc_norm_hidden.weight",
+            f"{b}.nextn.hc_head_norm.weight": "mtp.hyper_connection_mixer.hc_norm.weight",
+            f"{b}.nextn.hc_head_down.weight": f"{_P_HC_PLAIN}mtp_hc_head_down.weight",
+            f"{b}.nextn.hc_head_up.weight": f"{_P_HC_PLAIN}mtp_hc_head_up.weight",
+            f"{b}.hc_attn_norm.weight": f"{m}.attn_hyper_connection.hc_norm.weight",
+            f"{b}.hc_attn_down_inject.weight": f"{_P_HC_DOWN_INJ}mtp.0.attn.weight",
+            f"{b}.hc_attn_up.weight": f"{_P_HC_PLAIN}mtp_0_hc_attn_up.weight",
+            f"{b}.hc_ffn_norm.weight": f"{m}.mlp_hyper_connection.hc_norm.weight",
+            f"{b}.hc_ffn_down_inject.weight": f"{_P_HC_DOWN_INJ}mtp.0.mlp.weight",
+            f"{b}.hc_ffn_up.weight": f"{_P_HC_PLAIN}mtp_0_hc_ffn_up.weight",
+            f"{b}.attn_q.weight": f"{m}.self_attn.q_proj.weight",
+            f"{b}.attn_k.weight": f"{m}.self_attn.k_proj.weight",
+            f"{b}.attn_v.weight": f"{m}.self_attn.v_proj.weight",
+            f"{b}.attn_output.weight": f"{m}.self_attn.o_proj.weight",
+            f"{b}.attn_q_norm.weight": f"{m}.self_attn.q_norm.weight",
+            f"{b}.attn_k_norm.weight": f"{m}.self_attn.k_norm.weight",
+            f"{b}.indexer.q_proj.weight": f"{_P_IDX_Q}mtp.0.weight",
+            f"{b}.indexer.k_proj.weight": f"{_P_IDX_K}mtp.0.weight",
+            f"{b}.indexer.q_norm.weight": f"{m}.self_attn.indexer.q_layernorm.weight",
+            f"{b}.indexer.k_norm.weight": f"{m}.self_attn.indexer.k_layernorm.weight",
+            f"{b}.ffn_gate_inp.weight": f"{m}.mlp.gate.weight",
+            f"{b}.ffn_gate_inp_shexp.weight": f"{m}.mlp.shared_expert_gate.weight",
+            f"{b}.ffn_gate_shexp.weight": f"{m}.mlp.shared_expert.gate_proj.weight",
+            f"{b}.ffn_up_shexp.weight": f"{m}.mlp.shared_expert.up_proj.weight",
+            f"{b}.ffn_down_shexp.weight": f"{m}.mlp.shared_expert.down_proj.weight",
+            f"{b}.ffn_gate_exps.weight": f"{m}.mlp.experts.0.gate_proj.weight",
+            f"{b}.ffn_up_exps.weight": f"{m}.mlp.experts.0.up_proj.weight",
+            f"{b}.ffn_down_exps.weight": f"{m}.mlp.experts.0.down_proj.weight",
+        }
+        self._hc_target_map = {
+            "mtp_hc_head_down": "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+            "mtp_hc_head_up": "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+            "mtp_0_hc_attn_up": f"{m}.attn_hyper_connection.input_mix_weight_up.weight",
+            "mtp_0_hc_ffn_up": f"{m}.mlp_hyper_connection.input_mix_weight_up.weight",
+        }
+        self._virtual_targets = {
+            f"{_P_MTP_EH}weight": ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight"],
+            f"{_P_IDX_Q}mtp.0.weight": [f"{m}.self_attn.indexer.index_qk_proj.weight"],
+            f"{_P_IDX_K}mtp.0.weight": [f"{m}.self_attn.indexer.index_qk_proj.weight"],
+        }
+        self._indexer_pairs_by_layer = {}
+        return gguf_to_hf
+
     def _find_ple_sidecar(
         self, model_path: str, model_config: ModelConfig
     ) -> tuple[Path, dict]:
@@ -395,15 +458,16 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
         # Prune unused alternate keys (e.g., unmerged aliases when merged keys exist)
         gguf_to_hf = {k: v for k, v in gguf_to_hf.items() if k in all_gguf_names}
 
-        partition_unmapped_gguf_tensors(
-            all_gguf_names,
-            set(gguf_to_hf.keys()),
-            text_config.num_hidden_layers,
-            "qwen4exp",
-        )
+        if not self._is_mtp:
+            partition_unmapped_gguf_tensors(
+                all_gguf_names,
+                set(gguf_to_hf.keys()),
+                text_config.num_hidden_layers,
+                "qwen4exp",
+            )
 
         # PLE FP8 sidecar + KV buffers (if PLE layers are active)
-        if self._ple_layer_indices:
+        if not self._is_mtp and self._ple_layer_indices:
             bin_p, meta = self._find_ple_sidecar(model_path, model_config)
             self._ple_sidecar_dir = bin_p.parent
             self._ple_meta = meta
@@ -411,10 +475,25 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
 
         self.update_tie_word_embeddings(model_path, model_config.hf_config, gguf_to_hf)
         weight_type_map = self.get_weight_type_map(model_path, gguf_to_hf)
+        unquantized = self.get_unquantized_modules(weight_type_map)
+        if self._is_mtp:
+            # Qwen4ExpMultiTokenPredictor constructs layers with prefix
+            # mtp.layers.<num_hidden_layers> while load_weights uses mtp.layers.0.
+            aliased = list(unquantized)
+            for mod_name in unquantized:
+                if mod_name.startswith("mtp.layers.0."):
+                    aliased.append(
+                        mod_name.replace(
+                            "mtp.layers.0.",
+                            f"mtp.layers.{self._mtp_layer_idx}.",
+                            1,
+                        )
+                    )
+            unquantized = aliased
         self.load_spec = GGUFLoadSpec(
             weights_source=active_sources,
             gguf_to_hf_name_map=gguf_to_hf,
-            unquantized_modules=self.get_unquantized_modules(weight_type_map),
+            unquantized_modules=unquantized,
         )
         return self.load_spec
 
@@ -500,8 +579,8 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
         weights: Iterable[tuple[str, torch.Tensor]],
     ) -> Iterable[tuple[str, torch.Tensor]]:
         pending_qtype: dict[str, int] = {}
-        pending_idx_q: dict[int, tuple[torch.Tensor, int | None]] = {}
-        pending_idx_k: dict[int, tuple[torch.Tensor, int | None]] = {}
+        pending_idx_q: dict[tuple[str, int], tuple[torch.Tensor, int | None]] = {}
+        pending_idx_k: dict[tuple[str, int], tuple[torch.Tensor, int | None]] = {}
 
         k = self._gdn_k_heads
         v = self._gdn_v_heads
@@ -509,6 +588,18 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
         qkv_rows = (2 * k + v) * hd  # 8192
 
         for name, weight in weights:
+            # ── MTP 1->N nextn.eh_proj -> fc_embedding + fc_hidden ──
+            if name.startswith(_P_MTP_EH):
+                kind = name[len(_P_MTP_EH) :]
+                if kind == "qweight_type":
+                    yield "mtp.fc_embedding.qweight_type", weight
+                    yield "mtp.fc_hidden.qweight_type", weight.clone()
+                else:
+                    half = weight.shape[1] // 2
+                    yield f"mtp.fc_embedding.{kind}", weight[:, :half].contiguous()
+                    yield f"mtp.fc_hidden.{kind}", weight[:, half:].contiguous()
+                continue
+
             # ── 1->N merged GDN attn_qkv_gate ──
             if name.startswith(_P_QKV_GATE):
                 rest = name[len(_P_QKV_GATE) :]
@@ -557,9 +648,14 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
                     continue
                 qt = pending_qtype.pop(stem, None)
                 bf16 = _dequantize_to_bf16(weight, qt)
-                layer_s, sub = stem.split(".", 1)  # "{i}", "attn"|"mlp"
+                if stem.startswith("mtp."):
+                    layer_s, sub = stem[4:].split(".", 1)
+                    layer_prefix = f"mtp.layers.{int(layer_s)}"
+                else:
+                    layer_s, sub = stem.split(".", 1)  # "{i}", "attn"|"mlp"
+                    layer_prefix = f"model.layers.{int(layer_s)}"
                 hc_mod = "attn_hyper_connection" if sub == "attn" else "mlp_hyper_connection"
-                base = f"model.layers.{int(layer_s)}.{hc_mod}"
+                base = f"{layer_prefix}.{hc_mod}"
                 yield f"{base}.input_mix_weight_down.weight", bf16[: self._hc_lowrank]
                 yield (
                     f"{base}.block_inject_weight.weight",
@@ -581,18 +677,24 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
             if name.startswith(_P_IDX_Q) or name.startswith(_P_IDX_K):
                 is_q = name.startswith(_P_IDX_Q)
                 rest = name[len(_P_IDX_Q if is_q else _P_IDX_K) :]
-                layer_s, kind = rest.split(".", 1)
+                if rest.startswith("mtp."):
+                    scope = "mtp"
+                    layer_s, kind = rest[4:].split(".", 1)
+                else:
+                    scope = "model"
+                    layer_s, kind = rest.split(".", 1)
                 i = int(layer_s)
+                key = (scope, i)
                 if kind == "qweight_type":
-                    pending_qtype[f"idx_{'q' if is_q else 'k'}_{i}"] = int(weight.item())
+                    pending_qtype[f"idx_{scope}_{'q' if is_q else 'k'}_{i}"] = int(weight.item())
                     continue
-                qt = pending_qtype.pop(f"idx_{'q' if is_q else 'k'}_{i}", None)
+                qt = pending_qtype.pop(f"idx_{scope}_{'q' if is_q else 'k'}_{i}", None)
                 bucket = pending_idx_q if is_q else pending_idx_k
-                bucket[i] = (weight, qt)
-                if i in pending_idx_q and i in pending_idx_k:
-                    qw, q_qt = pending_idx_q.pop(i)
-                    kw, k_qt = pending_idx_k.pop(i)
-                    out_prefix = f"model.layers.{i}.self_attn.indexer.index_qk_proj"
+                bucket[key] = (weight, qt)
+                if key in pending_idx_q and key in pending_idx_k:
+                    qw, q_qt = pending_idx_q.pop(key)
+                    kw, k_qt = pending_idx_k.pop(key)
+                    out_prefix = f"{scope}.layers.{i}.self_attn.indexer.index_qk_proj"
                     if q_qt is None and k_qt is None:
                         yield f"{out_prefix}.weight", torch.cat([qw, kw], dim=0)
                     elif q_qt == k_qt and q_qt is not None:

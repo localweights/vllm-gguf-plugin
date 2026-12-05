@@ -229,36 +229,44 @@ def install() -> None:
         lc = getattr(vllm_config, "load_config", None)
         return str(getattr(lc, "load_format", "")).lower() == "gguf"
 
+    def _wrap_init(mod, cls):
+        _orig_init = cls.__init__
+
+        def __init__(self, *args, **kwargs):
+            vc = kwargs.get("vllm_config")
+            if vc is None and args:
+                vc = args[0]
+            if not _is_gguf_cfg(vc):
+                return _orig_init(self, *args, **kwargs)
+            saved = (mod.VocabParallelEmbedding, mod.ParallelLMHead)
+            mod.VocabParallelEmbedding = lambda *a, **k: _SharedPlaceholder()
+            mod.ParallelLMHead = lambda *a, **k: _SharedPlaceholder()
+            try:
+                _orig_init(self, *args, **kwargs)
+            finally:
+                mod.VocabParallelEmbedding, mod.ParallelLMHead = saved
+
+        cls.__init__ = __init__
+
     try:
         from vllm.model_executor.models import qwen3_5_mtp as _q
     except Exception:  # model file absent on some vLLM versions
         _q = None
     if _q is not None and not getattr(_q, "_gguf_mtp_placeholder_patched", False):
-
-        def _wrap_init(cls):
-            _orig_init = cls.__init__
-
-            def __init__(self, *args, **kwargs):
-                vc = kwargs.get("vllm_config")
-                if vc is None and args:
-                    vc = args[0]
-                if not _is_gguf_cfg(vc):
-                    return _orig_init(self, *args, **kwargs)
-                saved = (_q.VocabParallelEmbedding, _q.ParallelLMHead)
-                _q.VocabParallelEmbedding = lambda *a, **k: _SharedPlaceholder()
-                _q.ParallelLMHead = lambda *a, **k: _SharedPlaceholder()
-                try:
-                    _orig_init(self, *args, **kwargs)
-                finally:
-                    _q.VocabParallelEmbedding, _q.ParallelLMHead = saved
-
-            cls.__init__ = __init__
-
         # Only the two classes that allocate embed/lm_head (MoE MTP inherits
         # Qwen3_5MTP.__init__ via super()).
-        _wrap_init(_q.Qwen3_5MultiTokenPredictor)
-        _wrap_init(_q.Qwen3_5MTP)
+        _wrap_init(_q, _q.Qwen3_5MultiTokenPredictor)
+        _wrap_init(_q, _q.Qwen3_5MTP)
         _q._gguf_mtp_placeholder_patched = True
+
+    try:
+        from vllm.models.qwen4_exp.nvidia import mtp as _q4
+    except Exception:
+        _q4 = None
+    if _q4 is not None and not getattr(_q4, "_gguf_mtp_placeholder_patched", False):
+        _wrap_init(_q4, _q4.Qwen4ExpMultiTokenPredictor)
+        _wrap_init(_q4, _q4.Qwen4ExpMTP)
+        _q4._gguf_mtp_placeholder_patched = True
 
     def _is_placeholder_draft(draft) -> bool:
         return isinstance(
@@ -347,6 +355,15 @@ def install() -> None:
             )
             _orig_share(draft_model, draft_inner, target_inner)
             if was_placeholder:
+                if isinstance(
+                    getattr(draft_inner, "embed_tokens", None), _SharedPlaceholder
+                ):
+                    target_embed = getattr(target_inner, "embed_tokens", None) or getattr(
+                        target_inner, "embedding", None
+                    )
+                    if target_embed is not None:
+                        del draft_inner.embed_tokens
+                        draft_inner.embed_tokens = target_embed
                 if isinstance(
                     getattr(draft_inner, "embed_tokens", None), _SharedPlaceholder
                 ):

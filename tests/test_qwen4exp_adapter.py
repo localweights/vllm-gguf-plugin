@@ -293,3 +293,137 @@ def test_get_unquantized_modules_on_real_inventory(monkeypatch):
         "model.layers.3.self_attn.v_proj",
     ):
         assert quantized not in unquantized
+
+
+def test_qwen4exp_mtp_matches_and_name_map(monkeypatch):
+    from vllm_gguf_plugin import gguf_reader_cache
+
+    data = json.loads(FIXTURE.read_text())
+    type_names = {t["name"]: t["qname"] for t in data["unsloth_ud_iq4xs_1"]["tensors"]}
+    blk40 = {n for n in type_names if n.startswith("blk.40.")}
+    assert len(blk40) == 30
+
+    monkeypatch.setattr(gguf_reader_cache, "tensor_names", lambda _p: set(type_names))
+    monkeypatch.setattr(gguf_reader_cache, "tensor_type_names", lambda _p: type_names)
+
+    cfg = _make_config()
+    cfg.model_type = "qwen4_exp_mtp"
+    assert Qwen4ExpGGUFAdapter.matches(cfg)
+
+    adapter = Qwen4ExpGGUFAdapter(cfg)
+    monkeypatch.setattr(adapter, "_get_all_gguf_files", lambda _p: ["shard1.gguf"])
+    monkeypatch.setattr(adapter, "patch_hf_config", lambda _p, hc: hc)
+
+    mc = SimpleNamespace(hf_config=cfg)
+    gguf_to_hf = adapter.build_name_map(mc)
+    assert set(gguf_to_hf.keys()) == blk40
+    assert "token_embd.weight" not in gguf_to_hf
+    assert "output.weight" not in gguf_to_hf
+
+    spec = adapter.prepare_loading("shard1.gguf", mc)
+    unq = set(spec.unquantized_modules)
+    for expected in (
+        "mtp.layers.0.self_attn.indexer.index_qk_proj",
+        "mtp.layers.40.self_attn.indexer.index_qk_proj",
+        "mtp.layers.0.mlp.gate",
+        "mtp.layers.40.mlp.gate",
+        "mtp.layers.0.mlp.shared_expert_gate",
+        "mtp.layers.40.mlp.shared_expert_gate",
+    ):
+        assert expected in unq
+
+
+def test_qwen4exp_mtp_map_weights_round_trip():
+    from vllm_gguf_plugin.weights_adapter.qwen4exp import _P_MTP_EH
+
+    cfg = _make_config()
+    cfg.model_type = "qwen4_exp_mtp"
+    adapter = Qwen4ExpGGUFAdapter(cfg)
+    adapter.build_name_map(SimpleNamespace(hf_config=cfg))
+
+    eh_raw = torch.randint(0, 256, (2048, 2816), dtype=torch.uint8)
+    enorm = torch.full((2048,), 1.15, dtype=torch.float32)
+    hnorm = torch.full((8192,), 1.66, dtype=torch.float32)
+    hc_head_norm = torch.full((8192,), 5.18, dtype=torch.float32)
+    hc_arr = np.concatenate(
+        [np.ones((256, 32), dtype=np.float32), np.full((4, 32), 2.0, dtype=np.float32)],
+        axis=0,
+    )
+    hc_raw = gguf.quants.quantize(hc_arr, gguf.GGMLQuantizationType.Q8_0)
+    idx_q = torch.randn(16, 32, dtype=torch.bfloat16)
+    idx_k = torch.randn(4, 32, dtype=torch.bfloat16)
+
+    inp = [
+        (f"{_P_MTP_EH}qweight_type", torch.tensor(int(gguf.GGMLQuantizationType.Q5_K))),
+        (f"{_P_MTP_EH}qweight", eh_raw),
+        ("mtp.pre_fc_norm_embedding.weight", enorm),
+        ("mtp.pre_fc_norm_hidden.weight", hnorm),
+        ("mtp.hyper_connection_mixer.hc_norm.weight", hc_head_norm),
+        (f"{_P_HC_DOWN_INJ}mtp.0.attn.qweight_type", torch.tensor(int(gguf.GGMLQuantizationType.Q8_0))),
+        (f"{_P_HC_DOWN_INJ}mtp.0.attn.qweight", torch.from_numpy(hc_raw)),
+        (f"{_P_HC_DOWN_INJ}mtp.0.mlp.qweight_type", torch.tensor(int(gguf.GGMLQuantizationType.Q8_0))),
+        (f"{_P_HC_DOWN_INJ}mtp.0.mlp.qweight", torch.from_numpy(hc_raw)),
+        (f"{_P_IDX_Q}mtp.0.weight", idx_q),
+        (f"{_P_IDX_K}mtp.0.weight", idx_k),
+    ]
+    out = dict(adapter.map_weights(inp))
+
+    assert out["mtp.fc_embedding.qweight"].shape == (2048, 1408)
+    assert out["mtp.fc_hidden.qweight"].shape == (2048, 1408)
+    assert torch.equal(out["mtp.fc_embedding.qweight"], eh_raw[:, :1408])
+    assert torch.equal(out["mtp.fc_hidden.qweight"], eh_raw[:, 1408:])
+    assert int(out["mtp.fc_embedding.qweight_type"].item()) == int(gguf.GGMLQuantizationType.Q5_K)
+    assert int(out["mtp.fc_hidden.qweight_type"].item()) == int(gguf.GGMLQuantizationType.Q5_K)
+
+    assert torch.allclose(out["mtp.pre_fc_norm_embedding.weight"], torch.full((2048,), 0.15))
+    assert torch.allclose(out["mtp.pre_fc_norm_hidden.weight"], torch.full((8192,), 0.66))
+    assert torch.allclose(out["mtp.hyper_connection_mixer.hc_norm.weight"], torch.full((8192,), 4.18))
+    assert torch.allclose(out["mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight"].float(), torch.ones(256, 32))
+    assert torch.allclose(out["mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight"].float(), torch.full((4, 32), 2.0))
+    assert torch.equal(out["mtp.layers.0.self_attn.indexer.index_qk_proj.weight"], torch.cat([idx_q, idx_k], dim=0))
+
+
+def test_qwen4exp_mtp_placeholder_sharing(monkeypatch):
+    import torch.nn as nn
+    from vllm.config import speculative as spec
+    from vllm.models.qwen4_exp.nvidia import mtp as q4
+    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eu
+    import vllm_gguf_plugin.mtp_enable as mtp_enable
+    from vllm_gguf_plugin.weights_adapter import default as wa
+
+    allocs = []
+
+    class FakePred(nn.Module):
+        def __init__(self, *, vllm_config, prefix=""):
+            super().__init__()
+            self.embed_tokens = q4.VocabParallelEmbedding(64, 16)
+
+    class FakeQ4MTP(nn.Module):
+        def __init__(self, *, vllm_config, prefix=""):
+            super().__init__()
+            self.model = FakePred(vllm_config=vllm_config)
+            self.lm_head = q4.ParallelLMHead(64, 16)
+
+    monkeypatch.setattr(q4, "VocabParallelEmbedding", lambda *a, **k: (allocs.append("embed"), nn.Embedding(64, 16))[1])
+    monkeypatch.setattr(q4, "ParallelLMHead", lambda *a, **k: (allocs.append("lm_head"), nn.Linear(16, 64))[1])
+    monkeypatch.setattr(q4, "Qwen4ExpMultiTokenPredictor", FakePred)
+    monkeypatch.setattr(q4, "Qwen4ExpMTP", FakeQ4MTP)
+    monkeypatch.setattr(q4, "_gguf_mtp_placeholder_patched", False, raising=False)
+    monkeypatch.setattr(eu, "_gguf_mtp_log_patched", False, raising=False)
+    monkeypatch.setattr(eu, "maybe_share_target_embed", eu.maybe_share_target_embed)
+    monkeypatch.setattr(eu, "in_single_pp_stage", lambda: True)
+    monkeypatch.setattr(spec.SpeculativeConfig, "_gguf_mtp_patched", False, raising=False)
+    monkeypatch.setattr(spec.SpeculativeConfig, "hf_config_override", spec.SpeculativeConfig.hf_config_override)
+    monkeypatch.setattr(spec.SpeculativeConfig, "__post_init__", spec.SpeculativeConfig.__post_init__)
+    monkeypatch.setattr(wa.GGUFWeightsAdapter, "_gguf_mtp_namemap_patched", False, raising=False)
+    monkeypatch.setattr(wa.GGUFWeightsAdapter, "build_name_map", wa.GGUFWeightsAdapter.build_name_map)
+    mtp_enable.install()
+
+    gguf_vc = SimpleNamespace(quant_config=SimpleNamespace(get_name=lambda: "gguf"), load_config=None)
+    draft = q4.Qwen4ExpMTP(vllm_config=gguf_vc)
+    assert allocs == []
+
+    target_inner = nn.Module()
+    target_inner.embed_tokens = nn.Embedding(64, 16)
+    eu.maybe_share_target_embed(draft, draft.model, target_inner)
+    assert draft.model.embed_tokens is target_inner.embed_tokens
