@@ -14,6 +14,7 @@ import torch
 from transformers import AutoModelForCausalLM
 from vllm.logger import init_logger
 
+from .. import gguf_reader_cache
 from ..gguf_utils import maybe_patch_hf_config_from_gguf
 from ..weight_utils import (
     get_gguf_extra_tensor_names,
@@ -577,8 +578,7 @@ class GGUFWeightsAdapter(BaseGGUFWeightsAdapter):
             gguf_files = self._get_all_gguf_files(model_path)
             all_gguf_names = set()
             for gf in gguf_files:
-                reader = gguf.GGUFReader(gf)
-                all_gguf_names |= {t.name for t in reader.tensors}
+                all_gguf_names |= gguf_reader_cache.tensor_names(gf)
             partition_unmapped_gguf_tensors(
                 all_gguf_names,
                 set(gguf_to_hf_name_map.keys()),

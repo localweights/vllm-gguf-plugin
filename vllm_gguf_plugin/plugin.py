@@ -19,6 +19,7 @@ from .config_parser import GGUFConfigParser
 from .gguf_utils import check_gguf_file, is_gguf, is_remote_gguf, split_remote_gguf
 from .loader import GGUFModelLoader
 from .quantization import DiffusionGGUFConfig, GGUFConfig
+from .qwen4exp_config import register as _register_qwen4exp_gguf
 from .qwen35_config import register as _register_qwen35_gguf
 from .weights_adapter.diffusion.integration import _patch_diffusers_loader
 
@@ -80,6 +81,33 @@ def _patch_engine_args() -> None:
     EngineArgs._gguf_create_model_config_patched = True
 
 
+def _patch_engine_config_cache_release() -> None:
+    """Release parsed GGUF readers once the APIServer's config patching is done.
+
+    All config-side GGUF parsing (target model config, the MTP draft's model
+    config, HF-config patching) happens inside ``create_engine_config``; after
+    it returns nothing in that process reads the GGUF again.  The EngineCore
+    process releases its own readers at the end of its last load
+    (``loader._is_last_load_in_process``).
+    """
+    if getattr(EngineArgs, "_gguf_create_engine_config_patched", False):
+        return
+
+    original_create_engine_config = EngineArgs.create_engine_config
+
+    @wraps(original_create_engine_config)
+    def create_engine_config(self, *args, **kwargs):
+        try:
+            return original_create_engine_config(self, *args, **kwargs)
+        finally:
+            from . import gguf_reader_cache
+
+            gguf_reader_cache.clear()
+
+    EngineArgs.create_engine_config = create_engine_config
+    EngineArgs._gguf_create_engine_config_patched = True
+
+
 def _patch_speculator_probe() -> None:
     if getattr(arg_utils_module, "_gguf_speculator_probe_patched", False):
         return
@@ -124,9 +152,11 @@ def register() -> None:
     if not isinstance(parser, GGUFConfigParser):
         register_config_parser("gguf")(GGUFConfigParser)
     _patch_engine_args()
+    _patch_engine_config_cache_release()
     _patch_speculator_probe()
     _patch_diffusers_loader()
     _register_qwen35_gguf()
+    _register_qwen4exp_gguf()
     from .mtp_enable import install as _install_mtp
 
     _install_mtp()
@@ -138,10 +168,6 @@ def register() -> None:
     from .spec_plan_cache import install as _install_spec_plan_cache
 
     _install_spec_plan_cache()
-
-    from .mtp_eagle_group import _patch_eagle_group_annotation
-
-    _patch_eagle_group_annotation()
 
     from .sleep_wake_hybrid import _patch_init_fp8_kv_scales
 

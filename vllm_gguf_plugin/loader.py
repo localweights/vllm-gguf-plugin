@@ -16,6 +16,7 @@ from vllm.model_executor.model_loader.utils import (
 )
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from . import gguf_reader_cache
 from .quantization import GGUFConfig
 from .weight_utils import download_gguf, resolve_local_gguf
 from .weights_adapter import get_weights_adapter
@@ -62,6 +63,23 @@ def _mem_debug_iterator(weights):
             )
             last = alloc
         yield name, tensor
+
+
+def _is_last_load_in_process(vllm_config: VllmConfig, model_config: ModelConfig) -> bool:
+    """True when no further GGUF load follows this ``load_model`` call.
+
+    ``load_model`` runs for the target and, when speculative decoding uses a
+    draft model (MTP head), again for the draft *after* the target.  The parsed
+    GGUF readers are shared by both, so they may only be released after the
+    last of them.  The draft is recognised by identity with
+    ``speculative_config.draft_model_config``; a target load with a draft
+    pending keeps the cache.
+    """
+    spec = getattr(vllm_config, "speculative_config", None)
+    draft_cfg = getattr(spec, "draft_model_config", None) if spec else None
+    if draft_cfg is None:
+        return True  # no draft model configured: the target is the last load
+    return model_config is draft_cfg
 
 
 class GGUFModelLoader(BaseModelLoader):
@@ -130,6 +148,18 @@ class GGUFModelLoader(BaseModelLoader):
             )
 
     def load_model(
+        self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
+    ) -> nn.Module:
+        # Decided up front; the cache is released even if the last load raises,
+        # but never after a non-last load (the draft still needs the readers).
+        last = _is_last_load_in_process(vllm_config, model_config)
+        try:
+            return self._load_model_impl(vllm_config, model_config, prefix)
+        finally:
+            if last:
+                gguf_reader_cache.clear()
+
+    def _load_model_impl(
         self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
     ) -> nn.Module:
         device_config = vllm_config.device_config

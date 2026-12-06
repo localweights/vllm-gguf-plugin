@@ -147,17 +147,19 @@ def _read_gguf_metadata(path) -> dict:
     NOT the value, and must never be used here.  Large arrays (tokenizer
     vocab/merges) are returned as-is; callers only read scalar config keys.
     """
-    from gguf import GGUFReader
+    from . import gguf_reader_cache
 
-    reader = GGUFReader(path)
-    meta: dict = {}
-    for key in reader.fields.keys():
-        field = reader.get_field(key)
-        try:
-            meta[key] = field.contents() if field is not None else None
-        except Exception:
-            meta[key] = None
-    return meta
+    def _compute(reader) -> dict:
+        meta: dict = {}
+        for key in reader.fields.keys():
+            field = reader.get_field(key)
+            try:
+                meta[key] = field.contents() if field is not None else None
+            except Exception:
+                meta[key] = None
+        return meta
+
+    return gguf_reader_cache.metadata(path, _compute)
 
 
 

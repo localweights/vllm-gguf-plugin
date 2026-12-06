@@ -13,6 +13,8 @@ import torch
 from huggingface_hub import snapshot_download
 from vllm.logger import init_logger
 
+from . import gguf_reader_cache
+
 logger = init_logger(__name__)
 
 
@@ -74,9 +76,8 @@ def resolve_local_gguf(local_dir: str, quant_type: str) -> str:
 def get_gguf_extra_tensor_names(
     gguf_file: str | Path, gguf_to_hf_name_map: dict[str, str]
 ) -> list[str]:
-    reader = gguf.GGUFReader(gguf_file)
     expected_gguf_keys = set(gguf_to_hf_name_map.keys())
-    exact_gguf_keys = {tensor.name for tensor in reader.tensors}
+    exact_gguf_keys = gguf_reader_cache.tensor_names(gguf_file)
     extra_keys = expected_gguf_keys - exact_gguf_keys
     return [gguf_to_hf_name_map[key] for key in extra_keys]
 
@@ -84,11 +85,10 @@ def get_gguf_extra_tensor_names(
 def get_gguf_weight_type_map(
     gguf_file: str | Path, gguf_to_hf_name_map: dict[str, str]
 ) -> dict[str, str]:
-    reader = gguf.GGUFReader(gguf_file)
     return {
-        gguf_to_hf_name_map[tensor.name]: tensor.tensor_type.name
-        for tensor in reader.tensors
-        if tensor.name in gguf_to_hf_name_map
+        gguf_to_hf_name_map[name]: type_name
+        for name, type_name in gguf_reader_cache.tensor_type_names(gguf_file).items()
+        if name in gguf_to_hf_name_map
     }
 
 
@@ -111,7 +111,7 @@ def gguf_quant_weights_iterator_multi(
     _QUANT_TYPES = ("F32", "BF16", "F16")
 
     for gguf_file in gguf_files:
-        reader = gguf.GGUFReader(gguf_file)
+        reader = gguf_reader_cache.get_reader(gguf_file)
         for tensor in reader.tensors:
             if gguf_to_hf_name_map is not None:
                 if tensor.name not in gguf_to_hf_name_map:
@@ -140,14 +140,16 @@ def get_gguf_unquantized_params(gguf_files: list[str]) -> list[str]:
     _QUANT_TYPES = ("F32", "BF16", "F16")
     return list(
         {
-            tensor.name
+            name
             for gguf_file in gguf_files
-            for tensor in gguf.GGUFReader(gguf_file).tensors
-            if tensor.tensor_type.name in _QUANT_TYPES
+            for name, type_name in gguf_reader_cache.tensor_type_names(
+                gguf_file
+            ).items()
+            if type_name in _QUANT_TYPES
         }
     )
     # for gguf_file in gguf_files:
-    #     reader = gguf.GGUFReader(gguf_file)
+    #     reader = get_reader(gguf_file)
     #     for tensor in reader.tensors:
     #         if tensor.tensor_type.name in unquant_types:
     #             yield tensor.name.rsplit(".", 1)[0]
@@ -184,12 +186,14 @@ def partition_unmapped_gguf_tensors(
     if not unmapped:
         return 0
 
-    if arch not in ("qwen35", "qwen35moe"):
+    if arch not in ("qwen35", "qwen35moe", "qwen4exp"):
         raise GGUFUnmappedTensorError(unmapped)
 
     mtp_tensors: list[str] = []
     error_tensors: list[str] = []
     for name in unmapped:
+        if arch == "qwen4exp" and name == "per_layer_token_embd.weight":
+            continue
         m = _BLK_IDX_RE.match(name)
         if m:
             idx = int(m.group(1))
