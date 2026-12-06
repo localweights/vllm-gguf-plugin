@@ -275,17 +275,22 @@ def install() -> None:
             def _make_draft_vllm_config_gguf(vllm_config, *args, **kwargs):
                 draft_vc = _orig_make_draft(vllm_config, *args, **kwargs)
                 src_qc = getattr(vllm_config, "quant_config", None)
-                dst_qc = getattr(draft_vc, "quant_config", None)
-                if (
-                    _is_gguf_cfg(vllm_config)
-                    and src_qc is not None
-                    and dst_qc is not None
-                    and hasattr(src_qc, "unquantized_modules")
-                    and hasattr(dst_qc, "unquantized_modules")
-                ):
-                    for mod_name in src_qc.unquantized_modules:
-                        if mod_name not in dst_qc.unquantized_modules:
-                            dst_qc.unquantized_modules.append(mod_name)
+                if _is_gguf_cfg(vllm_config) and src_qc is not None:
+                    src_unq = list(getattr(src_qc, "unquantized_modules", []) or [])
+                    dst_qc = getattr(draft_vc, "quant_config", None)
+                    if dst_qc is None:
+                        from vllm.model_executor.model_loader.utils import (
+                            configure_quant_config,
+                        )
+                        from vllm_gguf_plugin.quantization.config import GGUFConfig
+
+                        dst_qc = GGUFConfig(unquantized_modules=src_unq)
+                        configure_quant_config(dst_qc, _q4.Qwen4ExpMTP)
+                        draft_vc.quant_config = dst_qc
+                    elif hasattr(dst_qc, "unquantized_modules"):
+                        for mod_name in src_unq:
+                            if mod_name not in dst_qc.unquantized_modules:
+                                dst_qc.unquantized_modules.append(mod_name)
                 return draft_vc
 
             _q4._make_draft_vllm_config = _make_draft_vllm_config_gguf

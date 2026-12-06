@@ -300,6 +300,11 @@ class GGUFLinearMethod(LinearMethodBase):
         if perm is not None:
             x = x.index_select(-1, perm)
 
+        # GGUF matmul kernels take 2D [M, K] inputs; flatten leading batch dims
+        # (e.g. Qwen4Exp MTP fc_hidden passes [num_tokens, hc_count, hidden_size]).
+        lead_shape = x.shape[:-1]
+        x = x.reshape(-1, x.shape[-1])
+
         shard_id = layer.qweight.shard_id
         if shard_id:
             shard_id = ["q", "k", "v"] if "q" in shard_id else shard_id
@@ -321,7 +326,7 @@ class GGUFLinearMethod(LinearMethodBase):
                 out = fused_mul_mat_gguf_op(x, qweight, shard_weight_types[0])
                 if bias is not None:
                     out.add_(bias)
-                return out
+                return out.view(*lead_shape, -1)
             result = []
             for idx in shard_id:
                 start, end, offset = layer.qweight.shard_offset_map[idx]
@@ -351,4 +356,4 @@ class GGUFLinearMethod(LinearMethodBase):
             out = fused_mul_mat_gguf_op(x, qweight, qweight_type)
         if bias is not None:
             out.add_(bias)
-        return out
+        return out.view(*lead_shape, -1)

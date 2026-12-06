@@ -442,6 +442,8 @@ def test_qwen4exp_mtp_signature_and_draft_unquantized(monkeypatch):
             self.vllm_config = vllm_config
 
     class FakeQ4MTP:
+        packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+
         def __init__(self, *, vllm_config, prefix=""):
             self.vllm_config = vllm_config
 
@@ -485,3 +487,53 @@ def test_qwen4exp_mtp_signature_and_draft_unquantized(monkeypatch):
         "mtp.layers.40.mlp.shared_expert_gate",
         "mtp.layers.40.self_attn.indexer.index_qk_proj",
     ]
+
+    # When upstream get_draft_quant_config returns None (draft_model_config.quantization is None),
+    # _make_draft_vllm_config wrapper creates a GGUFConfig and applies configure_quant_config.
+    monkeypatch.setattr(
+        q4,
+        "_make_draft_vllm_config",
+        lambda vc, s, n: SimpleNamespace(quant_config=None, load_config=None),
+    )
+    monkeypatch.setattr(q4, "_gguf_mtp_placeholder_patched", False, raising=False)
+    monkeypatch.setattr(eu, "_gguf_mtp_log_patched", False, raising=False)
+    monkeypatch.setattr(spec.SpeculativeConfig, "_gguf_mtp_patched", False, raising=False)
+    monkeypatch.setattr(wa.GGUFWeightsAdapter, "_gguf_mtp_namemap_patched", False, raising=False)
+    # Restore outer fake_make_draft behavior on wrapped none-returning func:
+    # install wraps q4._make_draft_vllm_config directly.
+    mtp_enable.install()
+    draft_vc_none = q4._make_draft_vllm_config(src_vc, 40, 1)
+    from vllm_gguf_plugin.quantization.config import GGUFConfig
+
+    assert isinstance(draft_vc_none.quant_config, GGUFConfig)
+    assert draft_vc_none.quant_config.unquantized_modules == [
+        "mtp.layers.40.mlp.gate",
+        "mtp.layers.40.mlp.shared_expert_gate",
+        "mtp.layers.40.self_attn.indexer.index_qk_proj",
+    ]
+    assert draft_vc_none.quant_config.packed_modules_mapping == {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"]
+    }
+
+
+def test_gguf_linear_apply_flattens_3d_input(monkeypatch):
+    import vllm_gguf_plugin.quantization as qpkg
+    from vllm_gguf_plugin.quantization.config import GGUFConfig
+    from vllm_gguf_plugin.quantization.linear import GGUFLinearMethod
+
+    seen_shapes = []
+
+    def fake_fused(x, qweight, wtype):
+        seen_shapes.append(tuple(x.shape))
+        return torch.zeros((x.shape[0], 8), dtype=x.dtype, device=x.device)
+
+    monkeypatch.setattr(qpkg, "fused_mul_mat_gguf", fake_fused)
+    method = GGUFLinearMethod(GGUFConfig())
+    layer = SimpleNamespace(
+        qweight=SimpleNamespace(shard_id=[]),
+        qweight_type=SimpleNamespace(weight_type=13),
+    )
+    x = torch.randn(3, 4, 16, dtype=torch.bfloat16)
+    out = method.apply(layer, x)
+    assert seen_shapes == [(12, 16)]
+    assert tuple(out.shape) == (3, 4, 8)
