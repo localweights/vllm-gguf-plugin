@@ -167,12 +167,16 @@ def partition_unmapped_gguf_tensors(
     mapped_keys: set[str],
     num_hidden_layers: int,
     arch: str,
+    *,
+    skip_indexer: bool = False,
 ) -> int:
     """Partition unmapped GGUF tensor names into MTP (skipped) vs error.
 
     For qwen35/qwen35moe arches, tensors in block indices >= num_hidden_layers
     belong to the MTP (NextN prediction) layer and are silently skipped with a
-    log line.  Any other unmapped tensor raises GGUFUnmappedTensorError.
+    log line.  For qwen4exp with ``skip_indexer=True``, ``.indexer.`` tensors
+    are also skipped cleanly.  Any other unmapped tensor raises
+    ``GGUFUnmappedTensorError``.
 
     For non-qwen35 arches, any unmapped tensor is an error.
 
@@ -190,6 +194,7 @@ def partition_unmapped_gguf_tensors(
         raise GGUFUnmappedTensorError(unmapped)
 
     mtp_tensors: list[str] = []
+    indexer_tensors: list[str] = []
     error_tensors: list[str] = []
     for name in unmapped:
         if arch == "qwen4exp" and name == "per_layer_token_embd.weight":
@@ -200,10 +205,19 @@ def partition_unmapped_gguf_tensors(
             if idx >= num_hidden_layers:
                 mtp_tensors.append(name)
                 continue
+        if arch == "qwen4exp" and skip_indexer and ".indexer." in name:
+            indexer_tensors.append(name)
+            continue
         error_tensors.append(name)
 
     if error_tensors:
         raise GGUFUnmappedTensorError(error_tensors)
+
+    if indexer_tensors:
+        logger.info(
+            "skipped %d QSA indexer tensors (indexer_n_heads is None)",
+            len(indexer_tensors),
+        )
 
     if mtp_tensors:
         logger.info(

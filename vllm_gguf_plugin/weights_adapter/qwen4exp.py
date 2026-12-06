@@ -128,6 +128,7 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
         self._is_mtp = False
         num_layers = int(text_cfg.num_hidden_layers)
         layer_types = list(text_cfg.layer_types)
+        use_qsa = getattr(text_cfg, "indexer_n_heads", None) is not None
 
         self._gdn_layer_indices = {
             i for i in range(num_layers) if layer_types[i] == "linear_attention"
@@ -247,24 +248,25 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
                 gguf_to_hf[f"{b}.attn_output.weight"] = f"{m}.self_attn.o_proj.weight"
                 gguf_to_hf[f"{b}.attn_q_norm.weight"] = f"{m}.self_attn.q_norm.weight"
                 gguf_to_hf[f"{b}.attn_k_norm.weight"] = f"{m}.self_attn.k_norm.weight"
-                gguf_to_hf[f"{b}.indexer.q_proj.weight"] = f"{_P_IDX_Q}{i}.weight"
-                gguf_to_hf[f"{b}.indexer.k_proj.weight"] = f"{_P_IDX_K}{i}.weight"
-                gguf_to_hf[f"{b}.indexer.q_norm.weight"] = (
-                    f"{m}.self_attn.indexer.q_layernorm.weight"
-                )
-                gguf_to_hf[f"{b}.indexer.k_norm.weight"] = (
-                    f"{m}.self_attn.indexer.k_layernorm.weight"
-                )
-                self._indexer_pairs_by_layer[i] = (
-                    f"{b}.indexer.q_proj.weight",
-                    f"{b}.indexer.k_proj.weight",
-                )
-                self._virtual_targets[f"{_P_IDX_Q}{i}.weight"] = [
-                    f"{m}.self_attn.indexer.index_qk_proj.weight"
-                ]
-                self._virtual_targets[f"{_P_IDX_K}{i}.weight"] = [
-                    f"{m}.self_attn.indexer.index_qk_proj.weight"
-                ]
+                if use_qsa:
+                    gguf_to_hf[f"{b}.indexer.q_proj.weight"] = f"{_P_IDX_Q}{i}.weight"
+                    gguf_to_hf[f"{b}.indexer.k_proj.weight"] = f"{_P_IDX_K}{i}.weight"
+                    gguf_to_hf[f"{b}.indexer.q_norm.weight"] = (
+                        f"{m}.self_attn.indexer.q_layernorm.weight"
+                    )
+                    gguf_to_hf[f"{b}.indexer.k_norm.weight"] = (
+                        f"{m}.self_attn.indexer.k_layernorm.weight"
+                    )
+                    self._indexer_pairs_by_layer[i] = (
+                        f"{b}.indexer.q_proj.weight",
+                        f"{b}.indexer.k_proj.weight",
+                    )
+                    self._virtual_targets[f"{_P_IDX_Q}{i}.weight"] = [
+                        f"{m}.self_attn.indexer.index_qk_proj.weight"
+                    ]
+                    self._virtual_targets[f"{_P_IDX_K}{i}.weight"] = [
+                        f"{m}.self_attn.indexer.index_qk_proj.weight"
+                    ]
 
             # ── PLE layer projections ──
             if i in self._ple_layer_indices:
@@ -312,6 +314,7 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
         self._mtp_layer_idx = layer_idx
         self._gdn_layer_indices = set()
         self._qsa_layer_indices = {layer_idx}
+        use_qsa = getattr(text_cfg, "indexer_n_heads", None) is not None
 
         b = f"blk.{layer_idx}"
         m = "mtp.layers.0"
@@ -334,10 +337,6 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
             f"{b}.attn_output.weight": f"{m}.self_attn.o_proj.weight",
             f"{b}.attn_q_norm.weight": f"{m}.self_attn.q_norm.weight",
             f"{b}.attn_k_norm.weight": f"{m}.self_attn.k_norm.weight",
-            f"{b}.indexer.q_proj.weight": f"{_P_IDX_Q}mtp.0.weight",
-            f"{b}.indexer.k_proj.weight": f"{_P_IDX_K}mtp.0.weight",
-            f"{b}.indexer.q_norm.weight": f"{m}.self_attn.indexer.q_layernorm.weight",
-            f"{b}.indexer.k_norm.weight": f"{m}.self_attn.indexer.k_layernorm.weight",
             f"{b}.ffn_gate_inp.weight": f"{m}.mlp.gate.weight",
             f"{b}.ffn_gate_inp_shexp.weight": f"{m}.mlp.shared_expert_gate.weight",
             f"{b}.ffn_gate_shexp.weight": f"{m}.mlp.shared_expert.gate_proj.weight",
@@ -355,9 +354,18 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
         }
         self._virtual_targets = {
             f"{_P_MTP_EH}weight": ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight"],
-            f"{_P_IDX_Q}mtp.0.weight": [f"{m}.self_attn.indexer.index_qk_proj.weight"],
-            f"{_P_IDX_K}mtp.0.weight": [f"{m}.self_attn.indexer.index_qk_proj.weight"],
         }
+        if use_qsa:
+            gguf_to_hf[f"{b}.indexer.q_proj.weight"] = f"{_P_IDX_Q}mtp.0.weight"
+            gguf_to_hf[f"{b}.indexer.k_proj.weight"] = f"{_P_IDX_K}mtp.0.weight"
+            gguf_to_hf[f"{b}.indexer.q_norm.weight"] = f"{m}.self_attn.indexer.q_layernorm.weight"
+            gguf_to_hf[f"{b}.indexer.k_norm.weight"] = f"{m}.self_attn.indexer.k_layernorm.weight"
+            self._virtual_targets[f"{_P_IDX_Q}mtp.0.weight"] = [
+                f"{m}.self_attn.indexer.index_qk_proj.weight"
+            ]
+            self._virtual_targets[f"{_P_IDX_K}mtp.0.weight"] = [
+                f"{m}.self_attn.indexer.index_qk_proj.weight"
+            ]
         self._indexer_pairs_by_layer = {}
         return gguf_to_hf
 
@@ -464,6 +472,7 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
                 set(gguf_to_hf.keys()),
                 text_config.num_hidden_layers,
                 "qwen4exp",
+                skip_indexer=(getattr(text_config, "indexer_n_heads", None) is None),
             )
 
         # PLE FP8 sidecar + KV buffers (if PLE layers are active)

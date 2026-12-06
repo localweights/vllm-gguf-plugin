@@ -537,3 +537,51 @@ def test_gguf_linear_apply_flattens_3d_input(monkeypatch):
     out = method.apply(layer, x)
     assert seen_shapes == [(12, 16)]
     assert tuple(out.shape) == (3, 4, 8)
+
+
+def test_qwen4exp_skips_indexer_when_indexer_n_heads_is_none():
+    data = json.loads(FIXTURE.read_text())
+    cfg = _make_config()
+    cfg.indexer_n_heads = None
+
+    # Main model map
+    adapter = Qwen4ExpGGUFAdapter(cfg)
+    gguf_to_hf = adapter.build_name_map(SimpleNamespace(hf_config=cfg))
+    assert not any(".indexer." in k for k in gguf_to_hf)
+    assert adapter._indexer_pairs_by_layer == {}
+    assert not any(
+        k.startswith(_P_IDX_Q) or k.startswith(_P_IDX_K) for k in adapter._virtual_targets
+    )
+
+    # Real inventory partition succeeds with skip_indexer=True and fails without it
+    s1_names = {t["name"] for t in data["unsloth_ud_iq4xs_1"]["tensors"]}
+    s2_names = {t["name"] for t in data["unsloth_ud_iq4xs_2"]["tensors"]}
+    all_names = s1_names | s2_names
+    active_map = {k: v for k, v in gguf_to_hf.items() if k in all_names}
+    skipped = partition_unmapped_gguf_tensors(
+        all_names, set(active_map.keys()), 40, "qwen4exp", skip_indexer=True
+    )
+    assert skipped == sum(1 for n in s1_names if n.startswith("blk.40.")) == 30
+
+    with pytest.raises(GGUFUnmappedTensorError):
+        partition_unmapped_gguf_tensors(
+            all_names, set(active_map.keys()), 40, "qwen4exp", skip_indexer=False
+        )
+    with pytest.raises(GGUFUnmappedTensorError):
+        partition_unmapped_gguf_tensors(
+            all_names | {"blk.0.mystery_tensor.weight"},
+            set(active_map.keys()),
+            40,
+            "qwen4exp",
+            skip_indexer=True,
+        )
+
+    # MTP draft map
+    cfg.model_type = "qwen4_exp_mtp"
+    mtp_adapter = Qwen4ExpGGUFAdapter(cfg)
+    mtp_map = mtp_adapter.build_name_map(SimpleNamespace(hf_config=cfg))
+    assert not any(".indexer." in k for k in mtp_map)
+    assert not any(
+        k.startswith(_P_IDX_Q) or k.startswith(_P_IDX_K)
+        for k in mtp_adapter._virtual_targets
+    )
