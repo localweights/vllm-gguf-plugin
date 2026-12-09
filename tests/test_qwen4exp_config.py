@@ -126,7 +126,7 @@ def test_map_qwen4exp_config_bf16_ple(tmp_path: Path):
 
     meta = _load_kvs("unsloth_ud_iq4xs_1")
     cfg = map_qwen4exp_config(meta, ple_row_count=160003584, ple_embedding_dtype="bfloat16")
-    assert cfg.ple_embedding_dtype == "bfloat16"
+    assert cfg.ple_embedding_dtype is None
 
     assert detect_ple_sidecar_dtype([tmp_path]) is None
     (tmp_path / "ple_fp8_meta.json").write_text(json.dumps({"dtype": "bfloat16"}))

@@ -64,10 +64,11 @@ class GGUFConfigParser(ConfigParserBase):
 
             detected_dtype = detect_ple_sidecar_dtype(search_dirs)
             if detected_dtype is not None:
-                config_dict["ple_embedding_dtype"] = detected_dtype
-                config.update({"ple_embedding_dtype": detected_dtype})
+                cfg_dtype = None if detected_dtype == "bfloat16" else detected_dtype
+                config_dict["ple_embedding_dtype"] = cfg_dtype
+                config.update({"ple_embedding_dtype": cfg_dtype})
                 if text_cfg is not config:
-                    text_cfg.update({"ple_embedding_dtype": detected_dtype})
+                    text_cfg.update({"ple_embedding_dtype": cfg_dtype})
 
         return config_dict, config
 

@@ -40,7 +40,7 @@ def map_qwen4exp_config(
     *,
     ple_row_count: int | None = None,
     split_ngram_parts: int = 128,
-    ple_embedding_dtype: str = "float8_e4m3fn",
+    ple_embedding_dtype: str | None = "float8_e4m3fn",
 ) -> PretrainedConfig:
     """Build a ``Qwen4ExpTextConfig`` from GGUF metadata KVs.
 
@@ -182,7 +182,8 @@ def map_qwen4exp_config(
             "mrope_interleaved": True,
         },
         # Extra dynamic fields read by vLLM Qwen4ExpModel / Qwen4ExpNGramEmbedding
-        "ple_embedding_dtype": ple_embedding_dtype,
+        # Upstream from_quant_config expects None for unquantized bfloat16 PLE
+        "ple_embedding_dtype": None if ple_embedding_dtype == "bfloat16" else ple_embedding_dtype,
         "mtp_num_hidden_layers": nextn,
         "num_nextn_predict_layers": nextn,
     }
@@ -251,7 +252,7 @@ def register() -> None:
         detected_dtype = detect_ple_sidecar_dtype([Path(gguf_checkpoint_path).parent])
         config = map_qwen4exp_config(
             meta,
-            ple_embedding_dtype=detected_dtype or "float8_e4m3fn",
+            ple_embedding_dtype=None if detected_dtype == "bfloat16" else (detected_dtype or "float8_e4m3fn"),
         )
         if not return_tensors:
             return {"config": config, "tensors": {}}
