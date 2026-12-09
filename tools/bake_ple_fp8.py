@@ -144,7 +144,10 @@ def bake_ple_fp8(
     tensor_name: str = "per_layer_token_embd.weight",
     chunk_rows: int = 262_144,
     sample_rows: int = 1_000_000,
+    dtype: str = "float8_e4m3fn",
 ) -> dict:
+    if dtype not in ("float8_e4m3fn", "bfloat16"):
+        raise ValueError(f"Unsupported PLE sidecar dtype {dtype!r}; expected 'float8_e4m3fn' or 'bfloat16'")
     t0 = time.time()
     gguf_path = Path(gguf_path)
     out_dir = Path(out_dir)
@@ -169,32 +172,40 @@ def bake_ple_fp8(
     c_lib = _load_c_lib() if qt == gguf.GGMLQuantizationType.IQ4_NL else None
     blocks_per_row = row_dim // 32
 
-    # Pass 1: global amax
-    amax = 0.0
-    if c_lib is not None:
-        # Process in chunks to keep page-cache pressure bounded
-        for start in range(0, num_rows, chunk_rows):
-            end = min(num_rows, start + chunk_rows)
-            chunk = np.ascontiguousarray(data[start:end])
-            n_blocks = (end - start) * blocks_per_row
-            cmax = float(c_lib.iq4nl_amax(chunk.ctypes.data, n_blocks))
-            if cmax > amax:
-                amax = cmax
+    # Pass 1: global amax (only required for float8_e4m3fn)
+    amax: float | None = None
+    weight_scale: float | None = None
+    if dtype == "float8_e4m3fn":
+        amax = 0.0
+        if c_lib is not None:
+            # Process in chunks to keep page-cache pressure bounded
+            for start in range(0, num_rows, chunk_rows):
+                end = min(num_rows, start + chunk_rows)
+                chunk = np.ascontiguousarray(data[start:end])
+                n_blocks = (end - start) * blocks_per_row
+                cmax = float(c_lib.iq4nl_amax(chunk.ctypes.data, n_blocks))
+                if cmax > amax:
+                    amax = cmax
+        else:
+            for start in range(0, num_rows, chunk_rows):
+                end = min(num_rows, start + chunk_rows)
+                dq = _dequant_chunk_py(np.ascontiguousarray(data[start:end]), qt)
+                cmax = float(np.max(np.abs(dq)))
+                if cmax > amax:
+                    amax = cmax
+
+        fp8_max = float(torch.finfo(torch.float8_e4m3fn).max)  # 448.0
+        weight_scale = amax / fp8_max if amax > 0.0 else 1.0
+        inv_scale = 1.0 / weight_scale
+        bin_name = "ple_fp8_table.bin"
     else:
-        for start in range(0, num_rows, chunk_rows):
-            end = min(num_rows, start + chunk_rows)
-            dq = _dequant_chunk_py(np.ascontiguousarray(data[start:end]), qt)
-            cmax = float(np.max(np.abs(dq)))
-            if cmax > amax:
-                amax = cmax
+        fp8_max = 0.0
+        inv_scale = 1.0
+        bin_name = "ple_bf16_table.bin"
 
-    fp8_max = float(torch.finfo(torch.float8_e4m3fn).max)  # 448.0
-    weight_scale = amax / fp8_max if amax > 0.0 else 1.0
-    inv_scale = 1.0 / weight_scale
-
-    # Pass 2: quantize to float8_e4m3fn & write ple_fp8_table.bin
-    bin_path = out_dir / "ple_fp8_table.bin"
-    tmp_path = out_dir / "ple_fp8_table.bin.tmp"
+    # Pass 2: convert & write sidecar binary
+    bin_path = out_dir / bin_name
+    tmp_path = out_dir / f"{bin_name}.tmp"
     buf = np.empty((min(chunk_rows, num_rows), row_dim), dtype=np.float32)
 
     with open(tmp_path, "wb") as f:
@@ -209,8 +220,12 @@ def bake_ple_fp8(
             else:
                 dq = _dequant_chunk_py(chunk, qt)
                 t_f32 = torch.from_numpy(np.ascontiguousarray(dq))
-            t_fp8 = (t_f32 * inv_scale).clamp_(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
-            f.write(t_fp8.view(torch.uint8).numpy().tobytes())
+            if dtype == "bfloat16":
+                out_bytes = t_f32.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+            else:
+                t_fp8 = (t_f32 * inv_scale).clamp_(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+                out_bytes = t_fp8.view(torch.uint8).numpy().tobytes()
+            f.write(out_bytes)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp_path, bin_path)
@@ -221,9 +236,13 @@ def bake_ple_fp8(
     idx = np.sort(rng.choice(num_rows, size=n_sample, replace=False))
     raw_sample = np.ascontiguousarray(data[idx])
     ref_f32 = _dequant_chunk_py(raw_sample, qt)
-    mm = np.memmap(bin_path, dtype=np.uint8, mode="r", shape=(num_rows, row_dim))
-    fp8_sample = torch.from_numpy(np.ascontiguousarray(mm[idx])).view(torch.float8_e4m3fn).to(torch.float32) * weight_scale
-    diff = fp8_sample.numpy() - ref_f32
+    if dtype == "bfloat16":
+        mm = np.memmap(bin_path, dtype=np.uint16, mode="r", shape=(num_rows, row_dim))
+        cand_sample = torch.from_numpy(np.ascontiguousarray(mm[idx])).view(torch.bfloat16).to(torch.float32)
+    else:
+        mm = np.memmap(bin_path, dtype=np.uint8, mode="r", shape=(num_rows, row_dim))
+        cand_sample = torch.from_numpy(np.ascontiguousarray(mm[idx])).view(torch.float8_e4m3fn).to(torch.float32) * weight_scale
+    diff = cand_sample.numpy() - ref_f32
     rel_rms = float(np.sqrt(np.mean(diff * diff)) / (np.sqrt(np.mean(ref_f32 * ref_f32)) + 1e-12))
 
     elapsed = time.time() - t0
@@ -231,7 +250,8 @@ def bake_ple_fp8(
         "source_gguf": str(gguf_path.name),
         "tensor_name": tensor_name,
         "source_qtype": qt.name,
-        "dtype": "float8_e4m3fn",
+        "dtype": dtype,
+        "bin_file": bin_name,
         "num_rows": num_rows,
         "row_dim": row_dim,
         "amax": amax,
@@ -249,7 +269,8 @@ def bake_ple_fp8(
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("gguf", help="Path to shard holding per_layer_token_embd.weight")
-    ap.add_argument("out_dir", help="Output directory for ple_fp8_table.bin and ple_fp8_meta.json")
+    ap.add_argument("out_dir", help="Output directory for PLE table binary and ple_fp8_meta.json")
+    ap.add_argument("--dtype", choices=("float8_e4m3fn", "bfloat16"), default="float8_e4m3fn")
     ap.add_argument("--chunk-rows", type=int, default=262_144)
     ap.add_argument("--sample-rows", type=int, default=1_000_000)
     args = ap.parse_args()
@@ -259,6 +280,7 @@ def main() -> int:
         args.out_dir,
         chunk_rows=args.chunk_rows,
         sample_rows=args.sample_rows,
+        dtype=args.dtype,
     )
     print(json.dumps(meta, indent=2))
     return 0

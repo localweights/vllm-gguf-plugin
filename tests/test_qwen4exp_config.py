@@ -119,3 +119,16 @@ def test_ple_hash_buffers_match_gguf_kvs():
     assert offsets == meta["qwen4exp.ple.head_offsets"]
     assert sizes == meta["qwen4exp.ple.head_vocab_sizes"]
     assert total_rows == 160003584
+
+
+def test_map_qwen4exp_config_bf16_ple(tmp_path: Path):
+    from vllm_gguf_plugin.qwen4exp_config import detect_ple_sidecar_dtype
+
+    meta = _load_kvs("unsloth_ud_iq4xs_1")
+    cfg = map_qwen4exp_config(meta, ple_row_count=160003584, ple_embedding_dtype="bfloat16")
+    assert cfg.ple_embedding_dtype == "bfloat16"
+
+    assert detect_ple_sidecar_dtype([tmp_path]) is None
+    (tmp_path / "ple_fp8_meta.json").write_text(json.dumps({"dtype": "bfloat16"}))
+    assert detect_ple_sidecar_dtype([tmp_path]) == "bfloat16"
+

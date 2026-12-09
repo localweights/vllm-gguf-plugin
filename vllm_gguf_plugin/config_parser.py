@@ -49,6 +49,26 @@ class GGUFConfigParser(ConfigParserBase):
         if is_gguf(original_model):
             config = maybe_patch_hf_config_from_gguf(str(original_model), config)
 
+        text_cfg = config.get_text_config()
+        if getattr(text_cfg, "model_type", None) in ("qwen4_exp_text", "qwen4_exp"):
+            from .qwen4exp_config import detect_ple_sidecar_dtype
+
+            search_dirs: list[Path] = []
+            orig_p = Path(original_model)
+            if orig_p.is_file():
+                search_dirs.append(orig_p.parent)
+            elif orig_p.is_dir():
+                search_dirs.append(orig_p)
+            if isinstance(resolved_model, (str, Path)) and Path(resolved_model).is_dir():
+                search_dirs.append(Path(resolved_model))
+
+            detected_dtype = detect_ple_sidecar_dtype(search_dirs)
+            if detected_dtype is not None:
+                config_dict["ple_embedding_dtype"] = detected_dtype
+                config.update({"ple_embedding_dtype": detected_dtype})
+                if text_cfg is not config:
+                    text_cfg.update({"ple_embedding_dtype": detected_dtype})
+
         return config_dict, config
 
     @staticmethod

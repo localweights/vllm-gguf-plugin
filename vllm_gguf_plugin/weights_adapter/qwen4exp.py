@@ -384,13 +384,18 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
 
         for d in candidates:
             meta_p = d / "ple_fp8_meta.json"
-            bin_p = d / "ple_fp8_table.bin"
-            if meta_p.is_file() and bin_p.is_file():
-                return bin_p, json.loads(meta_p.read_text())
+            if not meta_p.is_file():
+                continue
+            meta = json.loads(meta_p.read_text())
+            dtype = str(meta.get("dtype", "float8_e4m3fn"))
+            default_bin = "ple_bf16_table.bin" if dtype == "bfloat16" else "ple_fp8_table.bin"
+            bin_p = d / str(meta.get("bin_file") or default_bin)
+            if bin_p.is_file():
+                return bin_p, meta
 
         tried = ", ".join(str(c) for c in candidates)
         raise FileNotFoundError(
-            "Qwen4 PLE FP8 sidecar (ple_fp8_table.bin + ple_fp8_meta.json) not found. "
+            "Qwen4 PLE sidecar (ple_fp8_meta.json + table binary) not found. "
             f"Searched: [{tried}]. Run tools/bake_ple_fp8.py on shard 2 first or set "
             "VLLM_GGUF_PLE_FP8_DIR."
         )
@@ -549,10 +554,11 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
         if not self._ple_layer_indices or self._ple_sidecar_dir is None:
             return
         assert self._ple_meta is not None
-        bin_p = self._ple_sidecar_dir / "ple_fp8_table.bin"
+        dtype = str(self._ple_meta.get("dtype", "float8_e4m3fn"))
+        default_bin = "ple_bf16_table.bin" if dtype == "bfloat16" else "ple_fp8_table.bin"
+        bin_p = self._ple_sidecar_dir / str(self._ple_meta.get("bin_file") or default_bin)
         num_rows = int(self._ple_meta["num_rows"])
         row_dim = int(self._ple_meta["row_dim"])
-        weight_scale = float(self._ple_meta["weight_scale"])
 
         fd = os.open(bin_p, os.O_RDONLY)
         mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
@@ -561,8 +567,20 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
         self._ple_fd = fd
         self._ple_mmap = mm
 
-        table_u8 = torch.frombuffer(mm, dtype=torch.uint8).view(num_rows, row_dim)
-        table_fp8 = table_u8.view(torch.float8_e4m3fn)
+        if dtype == "bfloat16":
+            table = (
+                torch.frombuffer(mm, dtype=torch.uint16)
+                .view(num_rows, row_dim)
+                .view(torch.bfloat16)
+            )
+            weight_scale = None
+        else:
+            weight_scale = float(self._ple_meta["weight_scale"])
+            table = (
+                torch.frombuffer(mm, dtype=torch.uint8)
+                .view(num_rows, row_dim)
+                .view(torch.float8_e4m3fn)
+            )
 
         parts = self._ple_split_parts
         shard_size = (num_rows + parts - 1) // parts
@@ -574,12 +592,13 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
             end = min(num_rows, start + shard_size)
             if start >= end:
                 break
-            yield f"{prefix}.ngram_embedding.shard_{s}.weight", table_fp8[start:end]
+            yield f"{prefix}.ngram_embedding.shard_{s}.weight", table[start:end]
 
-        yield (
-            f"{prefix}.ngram_embedding.weight_scale",
-            torch.tensor([weight_scale], dtype=torch.float32),
-        )
+        if weight_scale is not None:
+            yield (
+                f"{prefix}.ngram_embedding.weight_scale",
+                torch.tensor([weight_scale], dtype=torch.float32),
+            )
         for buf_name, buf_tensor in self._ple_kv_buffers.items():
             yield f"{prefix}.{buf_name}", buf_tensor
 

@@ -75,7 +75,10 @@ def main() -> int:
         _read_gguf_metadata,
         map_qwen35_config,
     )
-    from vllm_gguf_plugin.qwen4exp_config import map_qwen4exp_config
+    from vllm_gguf_plugin.qwen4exp_config import (
+        detect_ple_sidecar_dtype,
+        map_qwen4exp_config,
+    )
 
     gguf_path = os.path.abspath(args.gguf)
     os.makedirs(args.out_dir, exist_ok=True)
@@ -94,15 +97,16 @@ def main() -> int:
 
     link = os.path.join(args.out_dir, os.path.basename(gguf_path))
 
-    # Symlink baked PLE FP8 sidecars if present next to the GGUF
+    # Symlink baked PLE sidecars if present next to the GGUF
     src_dir = os.path.dirname(gguf_path)
-    for sidecar in ("ple_fp8_table.bin", "ple_fp8_meta.json"):
+    for sidecar in ("ple_fp8_table.bin", "ple_bf16_table.bin", "ple_fp8_meta.json"):
         sp = os.path.join(src_dir, sidecar)
         if os.path.isfile(sp):
             _symlink_force(sp, os.path.join(args.out_dir, sidecar))
 
     if arch == "qwen4exp":
-        config = map_qwen4exp_config(meta)
+        detected_ple_dtype = detect_ple_sidecar_dtype([src_dir]) or "float8_e4m3fn"
+        config = map_qwen4exp_config(meta, ple_embedding_dtype=detected_ple_dtype)
     else:
         config = map_qwen35_config(arch, meta)
     config.architectures = [_ARCH_CLASS[arch]]

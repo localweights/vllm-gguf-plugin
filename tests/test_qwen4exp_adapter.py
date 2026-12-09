@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import mmap
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -256,6 +257,81 @@ def test_bake_ple_fp8_iq4nl_and_mmap_binding(tmp_path: Path):
     assert o1 - o0 == 32 * 128
     assert adapter._ple_mmap is not None
     adapter._ple_mmap.close()
+
+
+def test_bake_ple_bf16_and_mmap_binding(tmp_path: Path, monkeypatch):
+    tools_dir = str(Path(__file__).resolve().parent.parent / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from bake_ple_fp8 import bake_ple_fp8
+    from vllm.models.qwen4_exp.nvidia.ngram_embedding import _maps_entry
+
+    num_rows, row_dim = 128, 128
+    blocks_per_row = row_dim // 32
+    rng = np.random.default_rng(77)
+    raw_blocks = np.zeros((num_rows * blocks_per_row, 18), dtype=np.uint8)
+    scales = rng.uniform(0.01, 0.2, size=(num_rows * blocks_per_row,)).astype(np.float16)
+    raw_blocks[:, :2] = scales.view(np.uint8).reshape(-1, 2)
+    raw_blocks[:, 2:] = rng.integers(0, 256, size=(num_rows * blocks_per_row, 16), dtype=np.uint8)
+    raw_2d = raw_blocks.reshape(num_rows, blocks_per_row * 18)
+
+    gguf_path = tmp_path / "ple_bf16_test.gguf"
+    writer = gguf.GGUFWriter(str(gguf_path), "qwen4exp")
+    writer.add_tensor(
+        "per_layer_token_embd.weight",
+        raw_2d,
+        raw_shape=raw_2d.shape,
+        raw_dtype=gguf.GGMLQuantizationType.IQ4_NL,
+    )
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    meta = bake_ple_fp8(
+        gguf_path,
+        tmp_path,
+        chunk_rows=32,
+        sample_rows=128,
+        dtype="bfloat16",
+    )
+    assert meta["dtype"] == "bfloat16"
+    assert meta["bin_file"] == "ple_bf16_table.bin"
+    assert meta["weight_scale"] is None
+    assert meta["bin_bytes"] == num_rows * row_dim * 2
+    assert meta["sampled_rel_rms_error"] < 0.005
+
+    cfg = _make_config()
+    cfg.split_ngram_parts = 4
+    cfg.ple_embedding_dtype = "bfloat16"
+    adapter = Qwen4ExpGGUFAdapter(cfg)
+
+    monkeypatch.setenv("VLLM_GGUF_PLE_FP8_DIR", str(tmp_path))
+    found_bin, found_meta = adapter._find_ple_sidecar(str(gguf_path), type("MC", (), {"hf_config_path": None, "model": str(gguf_path)})())
+    assert found_bin.name == "ple_bf16_table.bin"
+    assert found_meta["dtype"] == "bfloat16"
+
+    adapter._ple_layer_indices = [1]
+    adapter._ple_split_parts = 4
+    adapter._ple_sidecar_dir = tmp_path
+    adapter._ple_meta = found_meta
+    adapter._ple_kv_buffers = {}
+
+    emitted = dict(adapter._iter_ple_sidecar_weights())
+    assert len([k for k in emitted if ".shard_" in k]) == 4
+    assert not any(k.endswith(".weight_scale") for k in emitted)
+
+    s0 = emitted["model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"]
+    s1 = emitted["model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight"]
+    assert s0.dtype == torch.bfloat16 and s0.shape == (32, 128)
+    p0, o0 = _maps_entry(s0.data_ptr())
+    p1, o1 = _maps_entry(s1.data_ptr())
+    assert Path(p0).resolve() == (tmp_path / "ple_bf16_table.bin").resolve()
+    assert o1 - o0 == 32 * 128 * 2
+    assert adapter._ple_mmap is not None
+    adapter._ple_mmap.close()
+    if adapter._ple_fd is not None:
+        os.close(adapter._ple_fd)
 
 
 def test_get_unquantized_modules_on_real_inventory(monkeypatch):

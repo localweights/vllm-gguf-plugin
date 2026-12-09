@@ -191,6 +191,33 @@ def map_qwen4exp_config(
     return config
 
 
+def detect_ple_sidecar_dtype(search_dirs: list[str | Path] | None = None) -> str | None:
+    """Detect active PLE sidecar dtype from ``ple_fp8_meta.json`` if present."""
+    import json
+    import os
+    from pathlib import Path
+
+    candidates: list[Path] = []
+    env_dir = os.environ.get("VLLM_GGUF_PLE_FP8_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir))
+    for d in search_dirs or ():
+        if d:
+            candidates.append(Path(d))
+
+    for d in candidates:
+        meta_p = d / "ple_fp8_meta.json"
+        if meta_p.is_file():
+            try:
+                meta = json.loads(meta_p.read_text())
+            except Exception:
+                continue
+            dtype = meta.get("dtype")
+            if dtype in ("float8_e4m3fn", "bfloat16"):
+                return str(dtype)
+    return None
+
+
 def register() -> None:
     """Register ``qwen4exp`` in transformers' GGUF loader (idempotent)."""
     if _ARCH not in _gguf_utils.GGUF_SUPPORTED_ARCHITECTURES:
@@ -219,7 +246,13 @@ def register() -> None:
                 gguf_checkpoint_path, return_tensors, model_to_load, torch_dtype
             )
 
-        config = map_qwen4exp_config(meta)
+        from pathlib import Path
+
+        detected_dtype = detect_ple_sidecar_dtype([Path(gguf_checkpoint_path).parent])
+        config = map_qwen4exp_config(
+            meta,
+            ple_embedding_dtype=detected_dtype or "float8_e4m3fn",
+        )
         if not return_tensors:
             return {"config": config, "tensors": {}}
 
