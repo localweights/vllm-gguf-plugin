@@ -224,3 +224,38 @@ def test_adapter_emits_gguf_ple_shards_without_sidecar(tmp_path: Path):
         assert tuple(t.shape) == (32, 128)
         assert getattr(t, "_gguf_ple_spec", None) == spec
     clear_active_gguf_ple()
+
+
+def test_page_cache_prewarm_guards_and_execution(tmp_path: Path, monkeypatch):
+    from vllm_gguf_plugin import ple_gguf_offload as pgo
+
+    if Path("/proc/meminfo").is_file():
+        mem = pgo._mem_available_bytes()
+        assert mem is not None and mem > 0
+
+    gguf_path = tmp_path / "prewarm.gguf"
+    payload = b"\xAB" * (17 * 1024 * 1024)
+    gguf_path.write_bytes(payload)
+    spec = pgo.GGUFPLESpec(
+        gguf_path=str(gguf_path),
+        tensor_name="per_layer_token_embd.weight",
+        qtype_id=20,
+        qtype_name="IQ4_NL",
+        num_rows=len(payload) // 72,
+        row_dim=128,
+        data_offset=0,
+        row_bytes=72,
+    )
+
+    monkeypatch.setenv("VLLM_GGUF_PLE_PREWARM", "0")
+    assert pgo._maybe_start_page_cache_prewarm(spec) is None
+
+    monkeypatch.setenv("VLLM_GGUF_PLE_PREWARM", "1")
+    monkeypatch.setattr(pgo, "_mem_available_bytes", lambda: 1024 * 1024)
+    assert pgo._maybe_start_page_cache_prewarm(spec) is None
+
+    monkeypatch.setenv("VLLM_GGUF_PLE_PREWARM", "force")
+    t = pgo._maybe_start_page_cache_prewarm(spec)
+    assert t is not None
+    t.join(timeout=10)
+    assert not t.is_alive()

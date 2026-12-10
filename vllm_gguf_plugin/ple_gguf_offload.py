@@ -12,6 +12,7 @@ from __future__ import annotations
 import mmap
 import os
 import threading
+import time
 import weakref
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -230,6 +231,72 @@ def _close_fd(fd: int) -> None:
         pass
 
 
+def _mem_available_bytes() -> int | None:
+    """Return Linux ``MemAvailable`` in bytes, or ``None`` if unavailable."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) * 1024
+    except OSError:
+        return None
+    return None
+
+
+def _maybe_start_page_cache_prewarm(spec: GGUFPLESpec) -> threading.Thread | None:
+    """Sequentially read compressed PLE bytes into the OS page cache in background."""
+    mode = os.environ.get("VLLM_GGUF_PLE_PREWARM", "1").strip().lower()
+    if mode in ("0", "false", "no", "off"):
+        return None
+
+    tensor_bytes = spec.num_rows * spec.row_bytes
+    if tensor_bytes < 16 * 1024 * 1024:
+        return None
+
+    if mode != "force":
+        mem_avail = _mem_available_bytes()
+        if mem_avail is not None and tensor_bytes > int(0.85 * mem_avail):
+            logger.info(
+                "Skipping GGUF PLE page-cache prewarm (%.2f GB > 85%% of %.2f GB MemAvailable)",
+                tensor_bytes / 1e9,
+                mem_avail / 1e9,
+            )
+            return None
+
+    def _prewarm() -> None:
+        t0 = time.monotonic()
+        chunk_bytes = 8 * 1024 * 1024
+        buf = bytearray(chunk_bytes)
+        mv = memoryview(buf)
+        pos = spec.data_offset
+        end = spec.data_offset + tensor_bytes
+        pfd = os.open(spec.gguf_path, os.O_RDONLY)
+        try:
+            while pos < end:
+                to_read = min(chunk_bytes, end - pos)
+                n = os.preadv(pfd, [mv[:to_read]], pos)
+                if n <= 0:
+                    break
+                pos += n
+        finally:
+            os.close(pfd)
+        dt = max(time.monotonic() - t0, 1e-6)
+        logger.info(
+            "Prewarmed GGUF PLE page cache (%s): %.2f GB in %.2fs",
+            spec.qtype_name,
+            (pos - spec.data_offset) / 1e9,
+            dt,
+        )
+
+    thread = threading.Thread(
+        target=_prewarm, name="gguf-ple-prewarm", daemon=True
+    )
+    thread.start()
+    return thread
+
+
 def install() -> None:
     """Patch ``Qwen4ExpPLEDiskOffloadEmbedding`` for direct compressed GGUF reads."""
     global _INSTALLED
@@ -324,6 +391,7 @@ def install() -> None:
             spec.row_dim,
             spec.row_bytes,
         )
+        _maybe_start_page_cache_prewarm(spec)
 
     def _gather_host_rows(self: Any, ids: torch.Tensor) -> None:
         spec: GGUFPLESpec | None = getattr(self, "_gguf_ple_spec", None)
