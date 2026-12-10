@@ -172,3 +172,7 @@ def register() -> None:
     from .sleep_wake_hybrid import _patch_init_fp8_kv_scales
 
     _patch_init_fp8_kv_scales()
+
+    from .ple_gguf_offload import install as _install_ple_gguf_offload
+
+    _install_ple_gguf_offload()

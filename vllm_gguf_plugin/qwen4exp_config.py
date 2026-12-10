@@ -193,7 +193,7 @@ def map_qwen4exp_config(
 
 
 def detect_ple_sidecar_dtype(search_dirs: list[str | Path] | None = None) -> str | None:
-    """Detect active PLE sidecar dtype from ``ple_fp8_meta.json`` if present."""
+    """Detect active PLE dtype from ``ple_fp8_meta.json`` or direct GGUF PLE."""
     import json
     import os
     from pathlib import Path
@@ -216,6 +216,11 @@ def detect_ple_sidecar_dtype(search_dirs: list[str | Path] | None = None) -> str
             dtype = meta.get("dtype")
             if dtype in ("float8_e4m3fn", "bfloat16"):
                 return str(dtype)
+
+    from .ple_gguf_offload import find_gguf_ple
+
+    if find_gguf_ple(candidates) is not None:
+        return "bfloat16"
     return None
 
 

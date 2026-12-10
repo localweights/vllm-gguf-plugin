@@ -23,6 +23,12 @@ from ..weight_utils import (
     partition_unmapped_gguf_tensors,
 )
 from .base import GGUFLoadSpec
+from ..ple_gguf_offload import (
+    GGUFPLESpec,
+    find_gguf_ple,
+    install as _install_ple_gguf_offload,
+    register_active_gguf_ple,
+)
 from .default import (
     GGUFWeightsAdapter,
     _apply_gdn_1d_fixup,
@@ -76,6 +82,7 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
         self._ple_meta: dict | None = None
         self._ple_mmap: mmap.mmap | None = None
         self._ple_fd: int | None = None
+        self._ple_gguf_spec: GGUFPLESpec | None = None
         self._ple_kv_buffers: dict[str, torch.Tensor] = {}
         self._hc_lowrank: int = 256
         self._hc_count: int = 4
@@ -480,11 +487,31 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
                 skip_indexer=(getattr(text_config, "indexer_n_heads", None) is None),
             )
 
-        # PLE FP8 sidecar + KV buffers (if PLE layers are active)
+        # PLE FP8/BF16 sidecar OR direct GGUF PLE + KV buffers (if PLE layers are active)
+        self._ple_sidecar_dir = None
+        self._ple_meta = None
+        self._ple_gguf_spec = None
         if not self._is_mtp and self._ple_layer_indices:
-            bin_p, meta = self._find_ple_sidecar(model_path, model_config)
-            self._ple_sidecar_dir = bin_p.parent
-            self._ple_meta = meta
+            try:
+                bin_p, meta = self._find_ple_sidecar(model_path, model_config)
+            except FileNotFoundError:
+                gguf_ple = find_gguf_ple(all_files)
+                if gguf_ple is None:
+                    raise FileNotFoundError(
+                        f"Neither PLE sidecar (ple_fp8_meta.json) nor GGUF tensor "
+                        f"'per_layer_token_embd.weight' found for {model_path}"
+                    )
+                _install_ple_gguf_offload()
+                register_active_gguf_ple(gguf_ple)
+                for layer_idx in self._ple_layer_indices:
+                    register_active_gguf_ple(
+                        gguf_ple,
+                        prefix=f"model.layers.{layer_idx}.ple.ple_embedding.ngram_embedding",
+                    )
+                self._ple_gguf_spec = gguf_ple
+            else:
+                self._ple_sidecar_dir = bin_p.parent
+                self._ple_meta = meta
             self._ple_kv_buffers = self._read_ple_kv_buffers(active_sources[0])
 
         self.update_tie_word_embeddings(model_path, model_config.hf_config, gguf_to_hf)
@@ -755,3 +782,34 @@ class Qwen4ExpGGUFAdapter(GGUFWeightsAdapter):
             )
 
         yield from self._iter_ple_sidecar_weights()
+        yield from self._iter_ple_gguf_weights()
+
+    def _iter_ple_gguf_weights(self) -> Iterable[tuple[str, torch.Tensor]]:
+        spec = self._ple_gguf_spec
+        if not self._ple_layer_indices or spec is None:
+            return
+
+        _install_ple_gguf_offload()
+        register_active_gguf_ple(spec)
+        num_rows = spec.num_rows
+        parts = self._ple_split_parts
+        shard_size = (num_rows + parts - 1) // parts
+        sentinel_buf = torch.empty((shard_size, spec.row_dim), dtype=torch.bfloat16)
+
+        for layer_idx in self._ple_layer_indices:
+            prefix = f"model.layers.{layer_idx}.ple.ple_embedding"
+            register_active_gguf_ple(spec, prefix=f"{prefix}.ngram_embedding")
+            for s in range(parts):
+                start = s * shard_size
+                rows = max(0, min(shard_size, num_rows - start))
+                if rows == 0:
+                    continue
+                shard_t = sentinel_buf[:rows]
+                shard_t._gguf_ple_spec = spec
+                yield f"{prefix}.ngram_embedding.shard_{s}.weight", shard_t
+
+            for k, tensor in self._ple_kv_buffers.items():
+                if k.startswith("model.layers."):
+                    yield k, tensor
+                else:
+                    yield f"{prefix}.{k}", tensor
