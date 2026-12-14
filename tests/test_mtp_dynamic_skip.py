@@ -232,21 +232,30 @@ def mrv2_patched(monkeypatch):
 class _FakeSpeculator:
     """Instance-shaped stand-in (no engine boot)."""
 
-    def __init__(self, dynamic: bool, num_steps: int = 2, num_reqs: int = 3):
+    def __init__(
+        self,
+        dynamic: bool,
+        num_steps: int = 2,
+        num_reqs: int = 3,
+        schedule: list[list[int]] | None = None,
+    ):
         self.speculative_config = SimpleNamespace(
-            uses_dynamic_speculative_decoding=lambda: dynamic
+            uses_dynamic_speculative_decoding=lambda: dynamic,
+            num_speculative_tokens_per_batch_size=schedule,
         )
         self.num_speculative_steps = num_steps
         self.draft_tokens = torch.ones(num_reqs, num_steps, dtype=torch.int64)
 
 
-def _run_mrv2(speculator, **kwargs):
+def _run_mrv2(speculator, num_reqs: int = 3, has_prefill: bool = False, **kwargs):
     from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
         TargetDependentARSpeculator,
     )
 
     return TargetDependentARSpeculator.propose(
-        speculator, SimpleNamespace(num_reqs=3), **kwargs
+        speculator,
+        SimpleNamespace(num_reqs=num_reqs, has_prefill=has_prefill),
+        **kwargs,
     )
 
 
@@ -357,3 +366,35 @@ def test_mrv2_positional_flags_respected(mrv2_patched):
         spec, SimpleNamespace(num_reqs=3), *positional
     )
     assert mrv2_patched.calls == [], "positional k=0 step must be skipped"
+
+
+@needs_mrv2
+def test_mrv2_never_skips_prefill_chunks(mrv2_patched):
+    spec = _FakeSpeculator(
+        dynamic=True, num_reqs=3, schedule=[[1, 1, 1], [2, 4, 0]]
+    )
+    _run_mrv2(spec, num_reqs=3, has_prefill=True, num_speculative_tokens=0)
+    assert len(mrv2_patched.calls) == 1
+
+
+@needs_mrv2
+def test_mrv2_never_skips_when_schedule_has_no_k0_for_batch(mrv2_patched):
+    schedule = [[1, 1, 3], [2, 2, 2], [3, 4, 1]]
+    spec = _FakeSpeculator(dynamic=True, num_steps=3, num_reqs=4, schedule=schedule)
+    _run_mrv2(spec, num_reqs=1, has_prefill=False, num_speculative_tokens=0)
+    _run_mrv2(spec, num_reqs=4, has_prefill=False, num_speculative_tokens=0)
+    assert len(mrv2_patched.calls) == 2
+
+
+@needs_mrv2
+def test_mrv2_skips_decode_only_when_schedule_maps_batch_to_k0(mrv2_patched):
+    schedule = [[1, 1, 3], [2, 2, 2], [3, 4, 0]]
+    spec = _FakeSpeculator(dynamic=True, num_steps=3, num_reqs=4, schedule=schedule)
+    _run_mrv2(spec, num_reqs=1, has_prefill=False, num_speculative_tokens=0)
+    assert len(mrv2_patched.calls) == 1
+
+    mrv2_patched.calls.clear()
+    out = _run_mrv2(spec, num_reqs=3, has_prefill=False, num_speculative_tokens=0)
+    assert mrv2_patched.calls == []
+    assert out.shape == (3, 3)
+    assert torch.all(out == -1)

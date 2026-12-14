@@ -131,8 +131,34 @@ def _mrv2_step_flags(self, args, kwargs):
     return k, bool(dummy_run), bool(is_profile)
 
 
+def _schedule_allows_k0_for_batch(spec_config, num_reqs: int) -> bool:
+    """Return True iff the dynamic schedule resolves ``num_reqs`` to k=0.
+
+    Uses the exact inclusive-range + carry-forward semantics of vLLM's
+    ``build_dynamic_sd_schedule_lookup``. When a lightweight test stub does not
+    populate ``num_speculative_tokens_per_batch_size``, falls back to True.
+    """
+    schedule = getattr(spec_config, "num_speculative_tokens_per_batch_size", None)
+    if not schedule:
+        return True
+    if num_reqs <= 0:
+        return False
+    parsed = sorted(
+        ((int(entry[0]), int(entry[1]), int(entry[2])) for entry in schedule),
+        key=lambda entry: entry[0],
+    )
+    last_k: int | None = None
+    for lo, hi, k in parsed:
+        if num_reqs < lo:
+            return last_k == 0
+        if num_reqs <= hi:
+            return k == 0
+        last_k = k
+    return last_k == 0
+
+
 def _install_mrv2() -> None:
-    """Skip the drafter forward on dynamic-schedule k=0 steps (Model Runner V2)."""
+    """Skip the drafter forward on dynamic-schedule k=0 decode steps (Model Runner V2)."""
     try:  # MRV2 speculators do not exist on vLLM <= 0.25
         from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
             TargetDependentARSpeculator,
@@ -153,10 +179,15 @@ def _install_mrv2() -> None:
     def propose(self, input_batch, *args, **kwargs):
         spec_config = getattr(self, "speculative_config", None)
         k, dummy_run, is_profile = _mrv2_step_flags(self, args, kwargs)
+        has_prefill = bool(getattr(input_batch, "has_prefill", False))
         if (
             k == 0
             and spec_config is not None
             and spec_config.uses_dynamic_speculative_decoding()
+            # Never skip non-final prefill chunks: scheduler sets skip_drafts=True
+            # (k=0) on chunked prefill steps so the drafter still populates its KV.
+            and not has_prefill
+            and _schedule_allows_k0_for_batch(spec_config, input_batch.num_reqs)
             # Never skip inside a dummy/profiling/cudagraph-capture run: the
             # capture has to replay the real drafter forward.
             and not dummy_run
